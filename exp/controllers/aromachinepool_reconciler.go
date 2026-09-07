@@ -113,6 +113,7 @@ func (s *aroMachinePoolService) Reconcile(ctx context.Context, controlPlane *cpl
 
 	resources, err := mutators.ApplyMutators(ctx, s.scope.InfraMachinePool.Spec.Resources,
 		mutators.SetHcpOpenShiftNodePoolDefaults(hcpCluster.GetName(), s.scope.MachinePool),
+		mutators.SetResourceTags(s.scope.Cluster.Name, s.scope.InfraMachinePool.CreationTimestamp.Time),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to apply mutators: %w", err)
