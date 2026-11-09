@@ -56,6 +56,26 @@ rules:
   verbs:
   - create
 - apiGroups:
+  - authorization.azure.com
+  resources:
+  - roleassignments
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - authorization.azure.com
+  resources:
+  - roleassignments/status
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - authorization.k8s.io
   resources:
   - subjectaccessreviews
@@ -146,6 +166,32 @@ rules:
   - list
   - watch
 - apiGroups:
+  - controlplane.cluster.x-k8s.io
+  resources:
+  - arocontrolplanes
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - controlplane.cluster.x-k8s.io
+  resources:
+  - arocontrolplanes/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - controlplane.cluster.x-k8s.io
+  resources:
+  - arocontrolplanes/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
   - infrastructure.cluster.x-k8s.io
   resources:
   - aroclusters
@@ -215,6 +261,18 @@ rules:
   - update
   - watch
 - apiGroups:
+  - keyvault.azure.com
+  resources:
+  - vaults
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - kubernetesconfiguration.azure.com
   resources:
   - extensions
@@ -235,10 +293,31 @@ rules:
   - list
   - watch
 - apiGroups:
+  - managedidentity.azure.com
+  resources:
+  - userassignedidentities
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - managedidentity.azure.com
+  resources:
+  - userassignedidentities/status
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - network.azure.com
   resources:
   - bastionhosts
   - natgateways
+  - networksecuritygroups
   - privateendpoints
   - privatelinkservices
   - virtualnetworks
@@ -260,6 +339,30 @@ rules:
   - privatelinkservices/status
   - virtualnetworks/status
   - virtualnetworkssubnets/status
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - redhatopenshift.azure.com
+  resources:
+  - hcpopenshiftclusters
+  - hcpopenshiftclustersexternalauths
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - redhatopenshift.azure.com
+  resources:
+  - hcpopenshiftclusters/status
+  - hcpopenshiftclustersexternalauths/status
+  - hcpopenshiftclustersnodepools
+  - hcpopenshiftclustersnodepools/status
   verbs:
   - get
   - list
