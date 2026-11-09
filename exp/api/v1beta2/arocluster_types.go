@@ -27,19 +27,21 @@ import (
 // AROClusterSpec defines the desired state of AROCluster.
 type AROClusterSpec struct {
 	// ControlPlaneEndpoint represents the endpoint used to communicate with the control plane.
+	// It is set from the AROControlPlane's API server URL and kept when that URL is temporarily unavailable.
 	// +optional
 	ControlPlaneEndpoint clusterv1.APIEndpoint `json:"controlPlaneEndpoint,omitempty,omitzero"`
 
-	// Resources are embedded ASO resources to be managed by this AROCluster.
-	// These typically include ResourceGroup, VirtualNetwork, NetworkSecurityGroup,
-	// VirtualNetworksSubnet, Vault (Key Vault), UserAssignedIdentities, and RoleAssignments.
+	// Resources are embedded ASO resources to be managed by this AROCluster, in the AROCluster's namespace.
+	// The supported kinds are ResourceGroup, VirtualNetwork, VirtualNetworksSubnet, NetworkSecurityGroup,
+	// Vault (Key Vault), VaultKey (Key Vault key), UserAssignedIdentity and RoleAssignment.
 	// +optional
 	Resources []runtime.RawExtension `json:"resources,omitempty"`
 }
 
 // AROClusterStatus defines the observed state of AROCluster.
 type AROClusterStatus struct {
-	// Ready is true when the AROCluster infrastructure is ready and the control plane has an API server URL.
+	// Ready is true when all resources in spec.resources are ready (the ResourcesReady condition is true), the
+	// control plane endpoint is set and the AROControlPlane is ready. The Ready condition explains why it is false.
 	// +optional
 	Ready bool `json:"ready,omitempty"`
 
@@ -47,7 +49,8 @@ type AROClusterStatus struct {
 	// +optional
 	FailureDomains []clusterv1.FailureDomain `json:"failureDomains,omitempty"`
 
-	// Conditions define the current service state of the AROCluster.
+	// Conditions define the current service state of the AROCluster: ResourcesReady reports on the resources in
+	// spec.resources and Ready on the overall readiness described for the ready field.
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
 	// initialization provides observations of the AROCluster initialization process.
@@ -64,7 +67,7 @@ type AROClusterStatus struct {
 // AROClusterInitializationStatus provides observations of the AROCluster initialization process.
 type AROClusterInitializationStatus struct {
 	// provisioned is true when the AROCluster provider reports that the infra cluster is provisioned;
-	// an infra cluster is considered provisioned when it has a valid endpoint.
+	// it is set to true the first time the AROCluster is ready and is not reset afterwards.
 	// NOTE: this field is part of the Cluster API contract, and it is used to orchestrate initial Machine provisioning.
 	// +optional
 	Provisioned *bool `json:"provisioned,omitempty"`

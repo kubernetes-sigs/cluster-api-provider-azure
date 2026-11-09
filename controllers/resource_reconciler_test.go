@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -354,6 +355,13 @@ func TestResourceReconcilerPause(t *testing.T) {
 					Finalizers:      []string{"still deleting"},
 				},
 			},
+			&asoresourcesv1.ResourceGroup{
+				TypeMeta: rgTypeMeta,
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "not-owned",
+					Namespace: owner.Namespace,
+				},
+			},
 		}
 
 		r := &ResourceReconciler{
@@ -376,6 +384,11 @@ func TestResourceReconcilerPause(t *testing.T) {
 						Name: "not-yet-created",
 					},
 				}),
+				rgJSON(g, s, &asoresourcesv1.ResourceGroup{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "not-owned",
+					},
+				}),
 			},
 			owner: owner,
 		}
@@ -395,10 +408,72 @@ func TestResourceReconcilerPause(t *testing.T) {
 		g.Expect(r.List(ctx, resourceGroups)).To(Succeed())
 		g.Expect(resourceGroups.Items).To(ConsistOf(
 			haveNameAndAnnotations("deleted from spec", BeEmpty()),
-			haveNameAndAnnotations("not-yet-created", HaveKeyWithValue(asoannotations.ReconcilePolicy, string(asoannotations.ReconcilePolicySkip))),
+			haveNameAndAnnotations("not-owned", BeEmpty()),
 			haveNameAndAnnotations("rg1", HaveKeyWithValue(asoannotations.ReconcilePolicy, string(asoannotations.ReconcilePolicySkip))),
 			haveNameAndAnnotations("rg2", HaveKeyWithValue(asoannotations.ReconcilePolicy, string(asoannotations.ReconcilePolicySkip))),
-		), "Expected ResourceGroups should have been updated")
+		), "Pause should update only existing resources controlled by the owner and never create one")
+		for _, rg := range resourceGroups.Items {
+			if rg.Name == "rg1" || rg.Name == "rg2" {
+				g.Expect(metav1.IsControlledBy(&rg, owner)).To(BeTrue(), "pause must keep the controller reference of %s", rg.Name)
+			}
+		}
+	})
+
+	t.Run("pause does not apply pending spec changes", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+
+		owner := &infrav1.AzureASOManagedCluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: namespace,
+				UID:       "owner-uid",
+				Annotations: map[string]string{
+					ownedKindsAnnotation: getOwnedKindsValue([]schema.GroupVersionKind{asoresourcesv1.GroupVersion.WithKind("ResourceGroup")}),
+				},
+			},
+		}
+		live := &asoresourcesv1.ResourceGroup{
+			TypeMeta: rgTypeMeta,
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "rg",
+				Namespace:       owner.Namespace,
+				OwnerReferences: controlledBy(g, s, owner),
+				Labels:          map[string]string{"live-label": "live"},
+				Annotations:     map[string]string{"live-annotation": "live"},
+			},
+			Spec: asoresourcesv1.ResourceGroup_Spec{
+				Location: ptr.To("westus"),
+				Tags:     map[string]string{"tag": "live"},
+			},
+		}
+
+		r := &ResourceReconciler{
+			Client: fakeClientBuilder().WithObjects(live).Build(),
+			resources: []*unstructured.Unstructured{
+				rgJSON(g, s, &asoresourcesv1.ResourceGroup{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:   "rg",
+						Labels: map[string]string{"desired-label": "desired"},
+					},
+					Spec: asoresourcesv1.ResourceGroup_Spec{
+						Location: ptr.To("eastus"),
+						Tags:     map[string]string{"tag": "desired"},
+					},
+				}),
+			},
+			owner: owner,
+		}
+
+		g.Expect(r.Pause(ctx)).To(Succeed())
+
+		paused := &asoresourcesv1.ResourceGroup{}
+		g.Expect(r.Get(ctx, client.ObjectKeyFromObject(live), paused)).To(Succeed())
+		g.Expect(paused.Spec).To(Equal(live.Spec), "pause must not apply the desired spec")
+		g.Expect(paused.Labels).To(Equal(live.Labels))
+		g.Expect(paused.Annotations).To(Equal(map[string]string{
+			"live-annotation":              "live",
+			asoannotations.ReconcilePolicy: string(asoannotations.ReconcilePolicySkip),
+		}))
+		g.Expect(metav1.IsControlledBy(paused, owner)).To(BeTrue())
 	})
 }
 

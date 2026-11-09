@@ -23,12 +23,14 @@ import (
 	"slices"
 	"strings"
 
+	asoannotations "github.com/Azure/azure-service-operator/v2/pkg/common/annotations"
 	"github.com/Azure/azure-service-operator/v2/pkg/genruntime/conditions"
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -54,6 +56,17 @@ type ResourceReconciler struct {
 	resources []*unstructured.Unstructured
 	owner     resourceStatusObject
 	watcher   watcher
+}
+
+// NewResourceReconciler returns a ResourceReconciler that manages the given ASO resources on behalf of owner and
+// watches them with watcher.
+func NewResourceReconciler(c client.Client, resources []*unstructured.Unstructured, owner resourceStatusObject, w watcher) *ResourceReconciler {
+	return &ResourceReconciler{
+		Client:    c,
+		resources: resources,
+		owner:     owner,
+		watcher:   w,
+	}
 }
 
 type watcher interface {
@@ -85,7 +98,8 @@ func (r *ResourceReconciler) Delete(ctx context.Context) error {
 	return r.reconcile(ctx)
 }
 
-// Pause pauses reconciliation of the specified resources.
+// Pause pauses reconciliation of the specified resources. Only resources that already exist and are controlled by the
+// owner are updated: pausing never creates a resource.
 func (r *ResourceReconciler) Pause(ctx context.Context) error {
 	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.ResourceReconciler.Pause")
 	defer done()
@@ -102,14 +116,55 @@ func (r *ResourceReconciler) Pause(ctx context.Context) error {
 	for _, spec := range r.resources {
 		spec.SetNamespace(r.owner.GetNamespace())
 		gvk := spec.GroupVersionKind()
-		log.V(4).Info("pausing resource", "resource", klog.KObj(spec), "resourceVersion", gvk.GroupVersion(), "resourceKind", gvk.Kind)
-		err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(spec), client.FieldOwner("capz-manager"))
+		log := log.WithValues("resource", klog.KObj(spec), "resourceVersion", gvk.GroupVersion(), "resourceKind", gvk.Kind)
+
+		existing := &unstructured.Unstructured{}
+		existing.SetGroupVersionKind(gvk)
+		err := r.Get(ctx, client.ObjectKeyFromObject(spec), existing)
+		if apierrors.IsNotFound(err) {
+			log.V(4).Info("resource does not exist, nothing to pause")
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("failed to get resource: %w", err)
+		}
+		if controller := metav1.GetControllerOfNoCopy(existing); controller == nil || controller.UID != r.owner.GetUID() {
+			log.V(4).Info("resource is not controlled by this owner, not pausing it")
+			continue
+		}
+
+		log.V(4).Info("pausing resource")
+		err = r.Apply(ctx, client.ApplyConfigurationFromUnstructured(pausedResource(existing)), client.FieldOwner("capz-manager"))
 		if client.IgnoreNotFound(err) != nil {
 			return fmt.Errorf("failed to patch resource: %w", err)
 		}
 	}
 
 	return nil
+}
+
+// pausedResource returns the apply configuration that pauses a live resource: its current spec, labels, annotations
+// and owner references, plus the ASO skip reconcile policy. Applying the live values rather than the desired ones
+// keeps spec changes made while paused from reaching the resource, and including everything this field manager
+// previously applied keeps server-side apply from removing those fields. The next normal reconciliation applies the
+// desired object, which drops the skip annotation again.
+func pausedResource(live *unstructured.Unstructured) *unstructured.Unstructured {
+	paused := &unstructured.Unstructured{Object: map[string]interface{}{}}
+	if spec, ok := live.Object["spec"]; ok {
+		paused.Object["spec"] = runtime.DeepCopyJSONValue(spec)
+	}
+	paused.SetGroupVersionKind(live.GroupVersionKind())
+	paused.SetName(live.GetName())
+	paused.SetNamespace(live.GetNamespace())
+	paused.SetLabels(live.GetLabels())
+	paused.SetOwnerReferences(live.GetOwnerReferences())
+	anns := live.GetAnnotations()
+	if anns == nil {
+		anns = map[string]string{}
+	}
+	anns[asoannotations.ReconcilePolicy] = string(asoannotations.ReconcilePolicySkip)
+	paused.SetAnnotations(anns)
+	return paused
 }
 
 func (r *ResourceReconciler) reconcile(ctx context.Context) error {
@@ -175,7 +230,7 @@ func (r *ResourceReconciler) reconcile(ctx context.Context) error {
 	for _, obj := range toBeDeletedResources {
 		newStatus, err := r.deleteResource(ctx, obj)
 		if err != nil {
-			return fmt.Errorf("failed to delete %s %s/%s", obj.GroupVersionKind(), obj.Namespace, obj.Name)
+			return fmt.Errorf("failed to delete %s %s/%s: %w", obj.GroupVersionKind(), obj.Namespace, obj.Name, err)
 		}
 		if newStatus != nil {
 			newResourceStatuses = append(newResourceStatuses, *newStatus)

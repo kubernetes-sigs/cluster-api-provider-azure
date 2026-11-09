@@ -56,6 +56,26 @@ rules:
   verbs:
   - create
 - apiGroups:
+  - authorization.azure.com
+  resources:
+  - roleassignments
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - authorization.azure.com
+  resources:
+  - roleassignments/status
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - authorization.k8s.io
   resources:
   - subjectaccessreviews
@@ -146,8 +166,17 @@ rules:
   - list
   - watch
 - apiGroups:
+  - controlplane.cluster.x-k8s.io
+  resources:
+  - arocontrolplanes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - infrastructure.cluster.x-k8s.io
   resources:
+  - aroclusters
   - azureasomanagedclusters
   - azureasomanagedcontrolplanes
   - azureasomanagedmachinepools
@@ -171,6 +200,7 @@ rules:
 - apiGroups:
   - infrastructure.cluster.x-k8s.io
   resources:
+  - aroclusters/finalizers
   - azureasomanagedclusters/finalizers
   - azureasomanagedcontrolplanes/finalizers
   - azureasomanagedmachinepools/finalizers
@@ -179,6 +209,7 @@ rules:
 - apiGroups:
   - infrastructure.cluster.x-k8s.io
   resources:
+  - aroclusters/status
   - azureasomanagedclusters/status
   - azureasomanagedcontrolplanes/status
   - azureasomanagedmachinepools/status
@@ -212,6 +243,28 @@ rules:
   - update
   - watch
 - apiGroups:
+  - keyvault.azure.com
+  resources:
+  - vaultkeys
+  - vaults
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - keyvault.azure.com
+  resources:
+  - vaultkeys/status
+  - vaults/status
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - kubernetesconfiguration.azure.com
   resources:
   - extensions
@@ -232,10 +285,31 @@ rules:
   - list
   - watch
 - apiGroups:
+  - managedidentity.azure.com
+  resources:
+  - userassignedidentities
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - managedidentity.azure.com
+  resources:
+  - userassignedidentities/status
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - network.azure.com
   resources:
   - bastionhosts
   - natgateways
+  - networksecuritygroups
   - privateendpoints
   - privatelinkservices
   - virtualnetworks
@@ -253,6 +327,7 @@ rules:
   resources:
   - bastionhosts/status
   - natgateways/status
+  - networksecuritygroups/status
   - privateendpoints/status
   - privatelinkservices/status
   - virtualnetworks/status
