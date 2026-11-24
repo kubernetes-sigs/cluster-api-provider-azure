@@ -1,0 +1,23 @@
+Enable the GCSFaultToleranceEmbeddedStorage feature gate in the upstream Helm test values.
+
+Applied by scripts/kuberay-compat.sh to the kuberay v1.7.0 checkout before the operator is
+installed with .buildkite/values-kuberay-operator-override.yaml.
+
+Upstream's PR CI deploys the operator with the config/overlays/test-overrides kustomize
+overlay, which enables this gate. The Helm values file used for Helm installs (and by
+upstream's release automation) is missing it, so TestRayClusterEmbeddedGCSFaultToleranceWiring
+times out waiting for the operator-managed GCS PVC. This brings the Helm values in line with
+the overlay. Drop this patch once upstream syncs the two files.
+
+diff --git a/.buildkite/values-kuberay-operator-override.yaml b/.buildkite/values-kuberay-operator-override.yaml
+index ceda419..37fa38a 100644
+--- a/.buildkite/values-kuberay-operator-override.yaml
++++ b/.buildkite/values-kuberay-operator-override.yaml
+@@ -22,5 +22,7 @@ featureGates:
+     enabled: true
+   - name: SidecarSubmitterRestart
+     enabled: true
++  - name: GCSFaultToleranceEmbeddedStorage
++    enabled: true
+   - name: RayClusterMTLS
+     enabled: true
