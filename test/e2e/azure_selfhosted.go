@@ -125,6 +125,8 @@ func SelfHostedSpec(ctx context.Context, inputGetter func() SelfHostedSpecInput)
 			LogFolder:               filepath.Join(input.ArtifactFolder, "clusters", cluster.Name),
 		}, input.E2EConfig.GetIntervals(specName, "wait-controllers")...)
 
+		ensureWebhooksReady(ctx, selfHostedClusterProxy.GetClient())
+
 		By("Ensure API servers are stable before doing move")
 		// Nb. This check was introduced to prevent doing move to self-hosted in an aggressive way and thus avoid flakes.
 		// More specifically, we were observing the test failing to get objects from the API server during move, so we

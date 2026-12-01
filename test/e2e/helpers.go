@@ -48,11 +48,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/kubernetes"
 	typedappsv1 "k8s.io/client-go/kubernetes/typed/apps/v1"
 	typedbatchv1 "k8s.io/client-go/kubernetes/typed/batch/v1"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
-	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	capi_e2e "sigs.k8s.io/cluster-api/test/e2e"
 	"sigs.k8s.io/cluster-api/test/framework"
 	"sigs.k8s.io/cluster-api/test/framework/clusterctl"
@@ -970,28 +970,55 @@ func getSubscriptionID(g Gomega) string {
 }
 
 const (
-	caInjectionAnnotation         = "cert-manager.io/inject-ca-from"
-	webhookRefreshAnnotation      = "e2e.infrastructure.cluster.x-k8s.io/webhook-refreshed-at"
-	azureClusterMutatingWebhook   = "default.azurecluster.infrastructure.cluster.x-k8s.io"
-	azureClusterValidatingWebhook = "validation.azurecluster.infrastructure.cluster.x-k8s.io"
+	caInjectionAnnotation           = "cert-manager.io/inject-ca-from"
+	webhookRefreshAnnotation        = "e2e.infrastructure.cluster.x-k8s.io/webhook-refreshed-at"
+	azureClusterMutatingWebhook     = "default.azurecluster.infrastructure.cluster.x-k8s.io"
+	azureClusterValidatingWebhook   = "validation.azurecluster.infrastructure.cluster.x-k8s.io"
+	helmChartProxyMutatingWebhook   = "helmchartproxy.kb.io"
+	helmChartProxyValidatingWebhook = "vhelmchartproxy.kb.io"
 )
 
-// ensureWebhooksReady waits for CA injection and checks AzureCluster admission.
+// ensureWebhooksReady refreshes the CA-injected webhook configurations and
+// checks AzureCluster and HelmChartProxy admission.
 // A populated CA bundle does not mean kube-apiserver is using it yet.
 func ensureWebhooksReady(ctx context.Context, c client.Client) {
+	refreshWebhooksAfterCAInjection(ctx, c)
+
+	for _, probe := range []struct {
+		provider string
+		webhooks []string
+		run      func(context.Context, client.Client) error
+	}{
+		{provider: "CAPZ", webhooks: []string{azureClusterMutatingWebhook, azureClusterValidatingWebhook}, run: probeCAPZWebhooks},
+		{provider: "CAAPH", webhooks: []string{helmChartProxyMutatingWebhook, helmChartProxyValidatingWebhook}, run: probeCAAPHWebhooks},
+	} {
+		Byf("Verifying kube-apiserver can call the %s webhooks", probe.provider)
+		Eventually(ctx, func(ctx context.Context) error {
+			err := probe.run(ctx, c)
+			if isWebhookCallError(err, probe.webhooks...) {
+				Logf("Refreshing webhook configurations after a failed %s webhook call: %v", probe.provider, err)
+				if refreshErr := refreshWebhookConfigurations(ctx, c); refreshErr != nil {
+					return fmt.Errorf("%w; refreshing webhook configurations: %w", err, refreshErr)
+				}
+			}
+			return err
+		}, 5*time.Minute, 5*time.Second).Should(Succeed(), "kube-apiserver could not call the %s webhooks", probe.provider)
+	}
+}
+
+// refreshWebhooksAfterCAInjection waits for CA injection and then updates every
+// CA-injected webhook configuration once. kube-apiserver can keep calling a
+// webhook with the configuration it cached before the CA was injected until
+// that configuration is updated again. This covers every provider, including
+// the ones whose webhooks are not probed. It does not depend on provider
+// versions, so it is safe on management clusters running older releases.
+func refreshWebhooksAfterCAInjection(ctx context.Context, c client.Client) {
 	waitForWebhookCAInjection(ctx, c)
 
-	By("Verifying kube-apiserver can call the CAPZ webhooks")
+	By("Refreshing CA-injected webhook configurations in kube-apiserver")
 	Eventually(ctx, func(ctx context.Context) error {
-		err := probeCAPZWebhooks(ctx, c)
-		if isCAPZWebhookCallError(err) {
-			Logf("Refreshing CAPZ webhook configurations after a failed call: %v", err)
-			if refreshErr := refreshWebhookConfigurations(ctx, c); refreshErr != nil {
-				return fmt.Errorf("%w; refreshing CAPZ webhook configurations: %w", err, refreshErr)
-			}
-		}
-		return err
-	}, 5*time.Minute, 5*time.Second).Should(Succeed(), "kube-apiserver could not call the CAPZ webhooks")
+		return refreshWebhookConfigurations(ctx, c)
+	}, time.Minute, 5*time.Second).Should(Succeed(), "failed to refresh CA-injected webhook configurations")
 }
 
 // probeCAPZWebhooks dry-runs an AzureCluster create that the CAPZ validator
@@ -1024,12 +1051,44 @@ func probeCAPZWebhooks(ctx context.Context, c client.Client) error {
 	return err
 }
 
-// isCAPZWebhookCallError reports whether kube-apiserver failed to call an AzureCluster webhook.
-func isCAPZWebhookCallError(err error) bool {
+// probeCAAPHWebhooks dry-runs a HelmChartProxy create that the CAAPH validator
+// should reject for a repoURL that is not a URL.
+func probeCAAPHWebhooks(ctx context.Context, c client.Client) error {
+	probe := &unstructured.Unstructured{}
+	probe.SetAPIVersion("addons.cluster.x-k8s.io/v1alpha1")
+	probe.SetKind("HelmChartProxy")
+	probe.SetGenerateName("webhook-probe-")
+	probe.SetNamespace(metav1.NamespaceDefault)
+	if err := unstructured.SetNestedMap(probe.Object, map[string]any{
+		"chartName":       "webhook-probe",
+		"repoURL":         "not-a-url",
+		"clusterSelector": map[string]any{},
+	}, "spec"); err != nil {
+		return err
+	}
+	err := c.Create(ctx, probe, client.DryRunAll)
+	if err == nil {
+		return errors.New("dry-run HelmChartProxy create unexpectedly succeeded with an invalid repoURL")
+	}
+	var apiStatus apierrors.APIStatus
+	if !errors.As(err, &apiStatus) {
+		return err
+	}
+	// The wording of the denial is CAAPH's to change, so only its origin is checked.
+	status := apiStatus.Status()
+	if status.Code >= http.StatusBadRequest && status.Code < http.StatusInternalServerError &&
+		strings.HasPrefix(status.Message, fmt.Sprintf("admission webhook %q denied the request:", helmChartProxyValidatingWebhook)) {
+		return nil
+	}
+	return err
+}
+
+// isWebhookCallError reports whether kube-apiserver failed to call one of the named webhooks.
+func isWebhookCallError(err error, webhooks ...string) bool {
 	if !apierrors.IsInternalError(err) {
 		return false
 	}
-	for _, name := range []string{azureClusterMutatingWebhook, azureClusterValidatingWebhook} {
+	for _, name := range webhooks {
 		if strings.Contains(err.Error(), fmt.Sprintf("failed calling webhook %q", name)) {
 			return true
 		}
@@ -1037,16 +1096,15 @@ func isCAPZWebhookCallError(err error) bool {
 	return false
 }
 
-// refreshWebhookConfigurations annotates CAPZ's CA-injected webhook configurations
-// so kube-apiserver reloads them.
+// refreshWebhookConfigurations annotates every CA-injected webhook configuration
+// so kube-apiserver reloads it.
 func refreshWebhookConfigurations(ctx context.Context, c client.Client) error {
-	capz := client.MatchingLabels{clusterv1.ProviderNameLabel: "infrastructure-azure"}
 	var mutatingList admissionregistrationv1.MutatingWebhookConfigurationList
-	if err := c.List(ctx, &mutatingList, capz); err != nil {
+	if err := c.List(ctx, &mutatingList); err != nil {
 		return err
 	}
 	var validatingList admissionregistrationv1.ValidatingWebhookConfigurationList
-	if err := c.List(ctx, &validatingList, capz); err != nil {
+	if err := c.List(ctx, &validatingList); err != nil {
 		return err
 	}
 	configs := make([]client.Object, 0, len(mutatingList.Items)+len(validatingList.Items))

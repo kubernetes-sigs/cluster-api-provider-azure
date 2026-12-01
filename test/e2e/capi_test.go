@@ -221,6 +221,7 @@ var _ = Describe("Running the Cluster API E2E tests", func() {
 						SkipCleanup:               skipCleanup,
 						PreInit:                   getPreInitFunc(ctx),
 						PreUpgrade:                getPreUpgradeFunc(ctx),
+						PostNamespaceCreated:      getPostNamespaceCreatedFunc(ctx),
 						InitWithProvidersContract: "v1beta1",
 						ControlPlaneWaiters: clusterctl.ControlPlaneWaiters{
 							WaitForControlPlaneInitialized: EnsureControlPlaneInitialized,
@@ -248,6 +249,7 @@ var _ = Describe("Running the Cluster API E2E tests", func() {
 						SkipCleanup:               skipCleanup,
 						PreInit:                   getPreInitFunc(ctx),
 						PreUpgrade:                getPreUpgradeFunc(ctx),
+						PostNamespaceCreated:      getPostNamespaceCreatedFunc(ctx),
 						InitWithProvidersContract: "v1beta1",
 						ControlPlaneWaiters: clusterctl.ControlPlaneWaiters{
 							WaitForControlPlaneInitialized: EnsureControlPlaneInitialized,
@@ -277,6 +279,7 @@ var _ = Describe("Running the Cluster API E2E tests", func() {
 						SkipCleanup:                               skipCleanup,
 						PreInit:                                   getPreInitFunc(ctx),
 						PreUpgrade:                                getPreUpgradeFunc(ctx),
+						PostNamespaceCreated:                      getPostNamespaceCreatedFunc(ctx),
 						InitWithProvidersContract:                 "v1beta1",
 						ControlPlaneWaiters: clusterctl.ControlPlaneWaiters{
 							WaitForControlPlaneInitialized: EnsureControlPlaneInitialized,
@@ -317,6 +320,7 @@ var _ = Describe("Running the Cluster API E2E tests", func() {
 						SkipCleanup:                               skipCleanup,
 						PreInit:                                   getPreInitFunc(ctx),
 						PreUpgrade:                                getPreUpgradeFunc(ctx),
+						PostNamespaceCreated:                      getPostNamespaceCreatedFunc(ctx),
 						InitWithProvidersContract:                 "v1beta1",
 						ControlPlaneWaiters: clusterctl.ControlPlaneWaiters{
 							WaitForControlPlaneInitialized: EnsureControlPlaneInitialized,
@@ -403,6 +407,18 @@ func getPreInitFunc(ctx context.Context) func(proxy framework.ClusterProxy) {
 	return func(clusterProxy framework.ClusterProxy) {
 		identityName := e2eConfig.MustGetVariable(ClusterIdentityName)
 		Expect(os.Setenv(ClusterIdentityName, identityName)).To(Succeed())
+	}
+}
+
+// getPostNamespaceCreatedFunc refreshes the webhook configurations of the
+// management cluster the spec has just initialized. The spec also calls the
+// hook for the bootstrap cluster, whose webhooks the suite has already checked.
+func getPostNamespaceCreatedFunc(ctx context.Context) func(proxy framework.ClusterProxy, namespace string) {
+	return func(clusterProxy framework.ClusterProxy, _ string) {
+		if clusterProxy.GetKubeconfigPath() == bootstrapClusterProxy.GetKubeconfigPath() {
+			return
+		}
+		refreshWebhooksAfterCAInjection(ctx, clusterProxy.GetClient())
 	}
 }
 

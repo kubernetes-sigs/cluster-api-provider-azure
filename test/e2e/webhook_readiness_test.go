@@ -28,7 +28,9 @@ import (
 	. "github.com/onsi/gomega"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -84,7 +86,54 @@ func TestProbeCAPZWebhooks(t *testing.T) {
 			} else {
 				g.Expect(err).To(HaveOccurred())
 			}
-			g.Expect(isCAPZWebhookCallError(err)).To(Equal(tc.wantRefresh))
+			g.Expect(isWebhookCallError(err, azureClusterMutatingWebhook, azureClusterValidatingWebhook)).To(Equal(tc.wantRefresh))
+		})
+	}
+}
+
+func TestProbeCAAPHWebhooks(t *testing.T) {
+	helmChartProxy := schema.GroupKind{Group: "addons.cluster.x-k8s.io", Kind: "HelmChartProxy"}
+	denied := func(name string, status *apierrors.StatusError) error {
+		status.ErrStatus.Message = fmt.Sprintf("admission webhook %q denied the request: %s", name, status.ErrStatus.Message)
+		return status
+	}
+	callFailed := func(name string) error {
+		return apierrors.NewInternalError(fmt.Errorf("failed calling webhook %q: connection refused", name))
+	}
+
+	for _, tc := range []struct {
+		name        string
+		createErr   error
+		wantReady   bool
+		wantRefresh bool
+	}{
+		{name: "dry run succeeds with no webhooks registered"},
+		{name: "CAAPH is not installed", createErr: &meta.NoKindMatchError{GroupKind: helmChartProxy, SearchedVersions: []string{"v1alpha1"}}},
+		{name: "validator alone returns 500", createErr: denied(helmChartProxyValidatingWebhook, apierrors.NewInternalError(errors.New("recovered panic")))},
+		{name: "validator denies the repoURL", createErr: denied(helmChartProxyValidatingWebhook, apierrors.NewForbidden(schema.GroupResource{}, "", errors.New("unsupported scheme"))), wantReady: true},
+		{name: "validator reports the repoURL as invalid", createErr: denied(helmChartProxyValidatingWebhook, apierrors.NewInvalid(helmChartProxy, "probe", nil)), wantReady: true},
+		{name: "schema rejects the probe", createErr: apierrors.NewInvalid(helmChartProxy, "probe", nil)},
+		{name: "another webhook denies the probe", createErr: denied("other.example.com", apierrors.NewForbidden(schema.GroupResource{}, "", errors.New("denied")))},
+		{name: "mutator call failed", createErr: callFailed(helmChartProxyMutatingWebhook), wantRefresh: true},
+		{name: "validator call failed", createErr: callFailed(helmChartProxyValidatingWebhook), wantRefresh: true},
+		{name: "unrelated webhook call failed", createErr: callFailed("other.example.com")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			c := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(_ context.Context, _ client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					g.Expect(obj.GetObjectKind().GroupVersionKind()).To(Equal(helmChartProxy.WithVersion("v1alpha1")))
+					g.Expect((&client.CreateOptions{}).ApplyOptions(opts).DryRun).To(Equal([]string{metav1.DryRunAll}))
+					return tc.createErr
+				},
+			}).Build()
+			err := probeCAAPHWebhooks(t.Context(), c)
+			if tc.wantReady {
+				g.Expect(err).NotTo(HaveOccurred())
+			} else {
+				g.Expect(err).To(HaveOccurred())
+			}
+			g.Expect(isWebhookCallError(err, helmChartProxyMutatingWebhook, helmChartProxyValidatingWebhook)).To(Equal(tc.wantRefresh))
 		})
 	}
 }
@@ -99,8 +148,9 @@ func TestRefreshWebhookConfigurations(t *testing.T) {
 		}{
 			{name: "capz-injected", provider: "infrastructure-azure", injected: true, wantPatch: true},
 			{name: "capz-without-injection", provider: "infrastructure-azure"},
-			{name: "other-provider", provider: "cluster-api", injected: true},
-			{name: "unlabelled", injected: true},
+			{name: "other-provider-injected", provider: "addon-helm", injected: true, wantPatch: true},
+			{name: "unlabelled-injected", injected: true, wantPatch: true},
+			{name: "unlabelled-without-injection"},
 		} {
 			t.Run(fmt.Sprintf("%T/%s", kind, tc.name), func(t *testing.T) {
 				g := NewWithT(t)
