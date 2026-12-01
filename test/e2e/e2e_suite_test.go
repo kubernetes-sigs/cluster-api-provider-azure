@@ -200,7 +200,7 @@ func initBootstrapCluster(bootstrapClusterProxy framework.ClusterProxy, config *
 		LogFolder:               filepath.Join(artifactFolder, "clusters", bootstrapClusterProxy.GetName()),
 	}, config.GetIntervals(bootstrapClusterProxy.GetName(), "wait-controllers")...)
 
-	waitForWebhookCAInjection(ctx, bootstrapClusterProxy.GetClient())
+	ensureWebhooksReady(ctx, bootstrapClusterProxy.GetClient())
 }
 
 func tearDown(bootstrapClusterProvider bootstrap.ClusterProvider, bootstrapClusterProxy framework.ClusterProxy) {

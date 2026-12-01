@@ -46,17 +46,20 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	typedappsv1 "k8s.io/client-go/kubernetes/typed/apps/v1"
 	typedbatchv1 "k8s.io/client-go/kubernetes/typed/batch/v1"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	capi_e2e "sigs.k8s.io/cluster-api/test/e2e"
 	"sigs.k8s.io/cluster-api/test/framework"
 	"sigs.k8s.io/cluster-api/test/framework/clusterctl"
 	"sigs.k8s.io/cluster-api/test/framework/kubernetesversions"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-azure/azure"
 	"sigs.k8s.io/cluster-api-provider-azure/test/e2e/internal/kubeversion"
 )
@@ -966,14 +969,113 @@ func getSubscriptionID(g Gomega) string {
 	return subscriptionID
 }
 
-// waitForWebhookCAInjection waits for cert-manager's cainjector to populate
-// the caBundle field in all webhook configurations annotated with
-// cert-manager.io/inject-ca-from. This prevents a race condition where tests
-// start before the cainjector has finished injecting CA bundles, causing
-// webhook calls to fail with "x509: certificate signed by unknown authority".
-func waitForWebhookCAInjection(ctx context.Context, c client.Client) {
-	const caInjectionAnnotation = "cert-manager.io/inject-ca-from"
+const (
+	caInjectionAnnotation         = "cert-manager.io/inject-ca-from"
+	webhookRefreshAnnotation      = "e2e.infrastructure.cluster.x-k8s.io/webhook-refreshed-at"
+	azureClusterMutatingWebhook   = "default.azurecluster.infrastructure.cluster.x-k8s.io"
+	azureClusterValidatingWebhook = "validation.azurecluster.infrastructure.cluster.x-k8s.io"
+)
 
+// ensureWebhooksReady waits for CA injection and checks AzureCluster admission.
+// A populated CA bundle does not mean kube-apiserver is using it yet.
+func ensureWebhooksReady(ctx context.Context, c client.Client) {
+	waitForWebhookCAInjection(ctx, c)
+
+	By("Verifying kube-apiserver can call the CAPZ webhooks")
+	Eventually(ctx, func(ctx context.Context) error {
+		err := probeCAPZWebhooks(ctx, c)
+		if isCAPZWebhookCallError(err) {
+			Logf("Refreshing CAPZ webhook configurations after a failed call: %v", err)
+			if refreshErr := refreshWebhookConfigurations(ctx, c); refreshErr != nil {
+				return fmt.Errorf("%w; refreshing CAPZ webhook configurations: %w", err, refreshErr)
+			}
+		}
+		return err
+	}, 5*time.Minute, 5*time.Second).Should(Succeed(), "kube-apiserver could not call the CAPZ webhooks")
+}
+
+// probeCAPZWebhooks dry-runs an AzureCluster create that the CAPZ validator
+// should reject for a missing identityRef.
+func probeCAPZWebhooks(ctx context.Context, c client.Client) error {
+	probe := &infrav1.AzureCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: "webhook-probe-",
+			Namespace:    metav1.NamespaceDefault,
+		},
+	}
+	err := c.Create(ctx, probe, client.DryRunAll)
+	if err == nil {
+		return errors.New("dry-run AzureCluster create unexpectedly succeeded without spec.identityRef")
+	}
+	var apiStatus apierrors.APIStatus
+	if !errors.As(err, &apiStatus) {
+		return err
+	}
+	status := apiStatus.Status()
+	if status.Code != http.StatusUnprocessableEntity || status.Reason != metav1.StatusReasonInvalid || status.Details == nil ||
+		!strings.HasPrefix(status.Message, fmt.Sprintf("admission webhook %q denied the request:", azureClusterValidatingWebhook)) {
+		return err
+	}
+	for _, cause := range status.Details.Causes {
+		if cause.Type == metav1.CauseTypeFieldValueRequired && cause.Field == "spec.identityRef" {
+			return nil
+		}
+	}
+	return err
+}
+
+// isCAPZWebhookCallError reports whether kube-apiserver failed to call an AzureCluster webhook.
+func isCAPZWebhookCallError(err error) bool {
+	if !apierrors.IsInternalError(err) {
+		return false
+	}
+	for _, name := range []string{azureClusterMutatingWebhook, azureClusterValidatingWebhook} {
+		if strings.Contains(err.Error(), fmt.Sprintf("failed calling webhook %q", name)) {
+			return true
+		}
+	}
+	return false
+}
+
+// refreshWebhookConfigurations annotates CAPZ's CA-injected webhook configurations
+// so kube-apiserver reloads them.
+func refreshWebhookConfigurations(ctx context.Context, c client.Client) error {
+	capz := client.MatchingLabels{clusterv1.ProviderNameLabel: "infrastructure-azure"}
+	var mutatingList admissionregistrationv1.MutatingWebhookConfigurationList
+	if err := c.List(ctx, &mutatingList, capz); err != nil {
+		return err
+	}
+	var validatingList admissionregistrationv1.ValidatingWebhookConfigurationList
+	if err := c.List(ctx, &validatingList, capz); err != nil {
+		return err
+	}
+	configs := make([]client.Object, 0, len(mutatingList.Items)+len(validatingList.Items))
+	for i := range mutatingList.Items {
+		configs = append(configs, &mutatingList.Items[i])
+	}
+	for i := range validatingList.Items {
+		configs = append(configs, &validatingList.Items[i])
+	}
+
+	refreshedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, config := range configs {
+		annotations := config.GetAnnotations()
+		if _, ok := annotations[caInjectionAnnotation]; !ok {
+			continue
+		}
+		patch := client.MergeFrom(config.DeepCopyObject().(client.Object))
+		annotations[webhookRefreshAnnotation] = refreshedAt
+		config.SetAnnotations(annotations)
+		if err := c.Patch(ctx, config, patch); err != nil {
+			return errors.Wrapf(err, "failed to refresh %T %s", config, config.GetName())
+		}
+	}
+	return nil
+}
+
+// waitForWebhookCAInjection waits for cert-manager to populate CA bundles
+// on webhooks marked for injection.
+func waitForWebhookCAInjection(ctx context.Context, c client.Client) {
 	By("Waiting for webhook CA injection to complete")
 	Eventually(func(g Gomega) {
 		var validatingList admissionregistrationv1.ValidatingWebhookConfigurationList
