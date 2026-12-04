@@ -316,6 +316,7 @@ variables:
   # due to Ray startup timeouts under CFS throttling; Dasv5 (AMD EPYC 7763) passes unmodified.
   KUBERAY_COMPAT_NODE_MACHINE_TYPE: "Standard_D4as_v5"
   KUBERAY_COMPAT_SUITES: "" # Comma-separated subset of scripts/kuberay-compat.sh suites; empty runs all
+  KUBERAY_COMPAT_FEATURE_GATES: "" # Name[=true|false],...; replaces scripts/kuberay-compat-values gates when set
   KUBERAY_COMPAT_SCRIPT: "${PWD}/scripts/kuberay-compat.sh"
   EXP_AKS_RESOURCE_HEALTH: "true"
   EXP_MACHINE_POOL: "true"
