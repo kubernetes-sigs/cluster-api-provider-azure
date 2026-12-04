@@ -38,6 +38,8 @@ spec:
           env:
             - name: CAPI_GROUP
               value: "cluster.x-k8s.io"
+            - name: CAPI_VERSION
+              value: "v1beta1"
           volumeMounts:
             - name: workload-kubeconfig
               mountPath: /etc/kubernetes
