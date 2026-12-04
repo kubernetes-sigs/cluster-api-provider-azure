@@ -41,6 +41,7 @@ const (
 	KubeRayCompatRayImage             = "KUBERAY_COMPAT_RAY_IMAGE"
 	KubeRayCompatNodeMachineType      = "KUBERAY_COMPAT_NODE_MACHINE_TYPE"
 	KubeRayCompatSuites               = "KUBERAY_COMPAT_SUITES"
+	KubeRayCompatFeatureGates         = "KUBERAY_COMPAT_FEATURE_GATES"
 	KubeRayCompatScript               = "KUBERAY_COMPAT_SCRIPT"
 )
 
@@ -88,6 +89,7 @@ func KubeRayCompatSpec(ctx context.Context, inputGetter func() KubeRayCompatSpec
 		KubeRayCompatKubeRayVersion+"="+input.E2EConfig.MustGetVariable(KubeRayCompatKubeRayVersion),
 		KubeRayCompatRayImage+"="+input.E2EConfig.GetVariableOrEmpty(KubeRayCompatRayImage),
 		KubeRayCompatSuites+"="+input.E2EConfig.GetVariableOrEmpty(KubeRayCompatSuites),
+		KubeRayCompatFeatureGates+"="+input.E2EConfig.GetVariableOrEmpty(KubeRayCompatFeatureGates),
 	)
 	out := io.MultiWriter(GinkgoWriter, logFile)
 	cmd.Stdout = out
