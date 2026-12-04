@@ -22,10 +22,35 @@ stabilize before upgrading to v1.20.x. Skipping a CAPZ minor version can cause t
 than one minor version, which is unsupported and can result in failed CRD migrations or an unstable management
 cluster.
 
+### ASO v2.21 and v2.22 upgrade changes
+
+ASO v2.21 changed `ManagedCluster.spec.aadProfile.serverAppSecret` from a string to a Kubernetes Secret reference.
+Before upgrading to a CAPZ release that bundles ASO v2.21 or later, store the value in a Secret in the same
+namespace as the `ManagedCluster` and update the field to reference its name and key:
+
+```yaml
+aadProfile:
+  serverAppSecret:
+    name: aks-aad
+    key: server-app-secret
+```
+
+ASO v2.22 requires TLS 1.3 by default for the webhook and secure metrics servers. If a client still requires TLS
+1.2, set `TLS_MIN_VERSION=VersionTLS12` as described in
+[Configuration with Environment Variables](#configuration-with-environment-variables). See the
+[ASO v2.21 release notes](https://github.com/Azure/azure-service-operator/releases/tag/v2.21.0) and
+[ASO v2.22 release notes](https://github.com/Azure/azure-service-operator/releases/tag/v2.22.0).
+
 ### Pre-upgrade workaround for ASO-managed CRDs
 
-Until CAPZ's embedded ASO applies the CAPZ provider label automatically, label the ASO-managed CRDs before
-upgrading CAPZ. Run this command against the management cluster before `clusterctl upgrade`:
+Beginning with CAPZ v1.29.0, CAPZ configures its embedded ASO with
+`--crd-labels=cluster.x-k8s.io/provider=infrastructure-azure`, so ASO applies the CAPZ provider label to every
+CRD it manages and no manual step is needed.
+
+The label has to already be present when `clusterctl upgrade` runs, which means it must have been applied by
+the CAPZ release that is *currently installed* on the management cluster. When upgrading from a CAPZ release
+older than v1.29.0, label the ASO-managed CRDs yourself first. Run this command against the management cluster
+before `clusterctl upgrade`:
 
 ```bash
 kubectl label customresourcedefinitions \
@@ -113,6 +138,16 @@ after installing ASO with CAPZ:
 - `AZURE_RESOURCE_MANAGER_AUDIENCE`
 - `AZURE_RESOURCE_MANAGER_ENDPOINT`
 - `AZURE_SYNC_PERIOD`
+- `TLS_MIN_VERSION` (set to `VersionTLS12` only when TLS 1.2 compatibility is required)
+
+For a fresh installation, export `TLS_MIN_VERSION` before running `clusterctl init`. For an existing installation,
+set the key in the `aso-controller-settings` Secret and restart the ASO controller so it reads the updated value:
+
+```bash
+kubectl patch secret aso-controller-settings -n capz-system --type=merge \
+  -p '{"stringData":{"TLS_MIN_VERSION":"VersionTLS12"}}'
+kubectl rollout restart deployment/azureserviceoperator-controller-manager -n capz-system
+```
 
 More details on each can be found in [ASO's documentation](https://azure.github.io/azure-service-operator/guide/aso-controller-settings-options/).
 
