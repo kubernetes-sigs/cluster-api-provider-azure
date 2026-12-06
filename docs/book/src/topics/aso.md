@@ -12,28 +12,83 @@ More context around the decision for CAPZ to pivot towards using ASO can be foun
 
 ## Upgrading
 
-Each CAPZ release bundles a specific version of ASO, and CAPZ advances that bundled ASO version by at most one
-minor version per CAPZ minor release. Because ASO itself
-[must be upgraded one minor version at a time](https://azure.github.io/azure-service-operator/guide/upgrading/),
-**you must also upgrade CAPZ one minor version at a time** and not skip any minor versions.
+Each CAPZ release bundles a specific version of ASO. ASO releases more often than CAPZ, so a CAPZ minor release
+may need to advance the bundled ASO by more than one minor version to keep the projects aligned. ASO itself
+[recommends upgrading one minor version at a time](https://azure.github.io/azure-service-operator/guide/upgrading/);
+when a CAPZ release skips ASO minor versions, review the breaking changes for each skipped release against the
+ASO resource types in use, including any selected with `ADDITIONAL_ASO_CRDS`.
+**You must still upgrade CAPZ one minor version at a time** and not skip any CAPZ minor versions.
+
+For CAPZ v1.28 with ASO v2.20 to CAPZ v1.29 with ASO v2.22, the direct ASO upgrade is supported for
+CAPZ-managed resource types, provided you first complete the `ManagedCluster` `serverAppSecret` steps in
+[ASO v2.21 and v2.22 upgrade changes](#aso-v221-and-v222-upgrade-changes). The other breaking changes in the
+skipped releases do not affect resource types CAPZ manages: ASO v2.21 removes the retired Redis Enterprise
+resources and changes the type of `Workspace.spec.encryption.kekIdentity.useSystemAssignedIdentity` in
+`synapse`, and ASO v2.22 removes the `dbformariadb` resources. If you use any of these through
+`ADDITIONAL_ASO_CRDS` or as user-managed ASO resources, migrate or correct them before upgrading.
 
 For example, to upgrade from CAPZ v1.18.x to v1.20.x, first upgrade to v1.19.x and let the management cluster
-stabilize before upgrading to v1.20.x. Skipping a CAPZ minor version can cause the bundled ASO to jump more
-than one minor version, which is unsupported and can result in failed CRD migrations or an unstable management
-cluster.
+stabilize before upgrading to v1.20.x. Skipping a CAPZ minor version is unsupported because it can bypass CAPZ
+changes. This is separate from ASO versioning: a CAPZ release may bundle an ASO version that skips one or more
+ASO minor versions, provided you follow the compatibility checks above.
 
 ### ASO v2.21 and v2.22 upgrade changes
 
 ASO v2.21 changed `ManagedCluster.spec.aadProfile.serverAppSecret` from a string to a Kubernetes Secret reference.
-Before upgrading to a CAPZ release that bundles ASO v2.21 or later, store the value in a Secret in the same
-namespace as the `ManagedCluster` and update the field to reference its name and key:
+ASO does not migrate existing objects. If any `ManagedCluster` still stores the string when the ASO v2.21+ CRD is
+installed, the ASO conversion webhook cannot decode it:
 
-```yaml
-aadProfile:
-  serverAppSecret:
-    name: aks-aad
-    key: server-app-secret
+```text
+conversion webhook for containerservice.azure.com/v1api20250801storage, Kind=ManagedCluster failed:
+json: cannot unmarshal string into Go struct field ManagedClusterAADProfile.spec.aadProfile.serverAppSecret
+of type genruntime.SecretReference
 ```
+
+Every `get`, `patch` and `apply` of that object fails, and so does `list` of **all** `ManagedCluster` objects on the
+management cluster, which stalls ASO and CAPZ for every AKS cluster. The reference cannot be applied afterwards, and
+the CRD cannot be rolled back to the previous ASO release because the new storage version is already recorded.
+Remove the string **before** upgrading and add the reference **after**.
+
+This only affects clusters using the legacy Azure AD integration with `serverAppSecret` set. For each of them:
+
+1. Create a Secret holding the current value in the same namespace as the `ManagedCluster`. For a CAPZ-managed
+   cluster, also label it so `clusterctl move` carries it:
+
+   ```bash
+   kubectl create secret generic aks-aad -n <namespace> --from-file=server-app-secret=<file-with-the-value>
+   kubectl label secret aks-aad -n <namespace> clusterctl.cluster.x-k8s.io/move=true
+   ```
+
+2. Stop ASO from reconciling the resource with Azure, then remove the string:
+   - For an `AzureASOManagedControlPlane`, pause the `Cluster` (`spec.paused: true`). CAPZ then sets
+     `serviceoperator.azure.com/reconcile-policy: skip` on its ASO resources but still applies `spec.resources`, so
+     removing `serverAppSecret` from the `ManagedCluster` entry in `spec.resources` removes it from the
+     `ManagedCluster`.
+   - For a `ManagedCluster` you manage yourself, set the `serviceoperator.azure.com/reconcile-policy: skip`
+     annotation, then remove the field:
+     `kubectl patch managedcluster <name> -n <namespace> --type=merge -p '{"spec":{"aadProfile":{"serverAppSecret":null}}}'`.
+
+3. Confirm that no `ManagedCluster` still stores the field. This must print nothing:
+
+   ```bash
+   kubectl get managedclusters.containerservice.azure.com -A \
+     -o jsonpath='{range .items[?(@.spec.aadProfile.serverAppSecret)]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}'
+   ```
+
+   If an object is still listed, for example because another field manager also owns the field, remove it with
+   the `kubectl patch` command above.
+
+4. Upgrade CAPZ, which upgrades ASO and its CRDs.
+
+5. Set the reference where you removed the string (in `spec.resources` or on the `ManagedCluster`), then unpause
+   the `Cluster` or remove the `reconcile-policy` annotation:
+
+   ```yaml
+   aadProfile:
+     serverAppSecret:
+       name: aks-aad
+       key: server-app-secret
+   ```
 
 ASO v2.22 requires TLS 1.3 by default for the webhook and secure metrics servers. If a client still requires TLS
 1.2, set `TLS_MIN_VERSION=VersionTLS12` as described in
