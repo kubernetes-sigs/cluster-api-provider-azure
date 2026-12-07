@@ -121,9 +121,12 @@ spec:
                     x-kubernetes-map-type: atomic
                 type: object
               certPath:
-                description: CertPath is the path where certificates exist. When set,
-                  it takes precedence over ClientSecret for types that use certs like
-                  ServicePrincipalCertificate.
+                description: |-
+                  CertPath is the path where certificates exist. When set, it takes precedence over ClientSecret for types that use certs like ServicePrincipalCertificate.
+                  The path must be absolute, must not contain "..", and must be inside an explicitly allowed directory
+                  via the --identity-cert-path-allowed-dirs controller manager flag. Symlinks under that directory
+                  must be relative and their targets must resolve within the allowed directory. Reading certificates from the
+                  controller manager filesystem is disabled by default: reference a Secret with ClientSecret instead.
                 type: string
               clientID:
                 description: |-

@@ -24,10 +24,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
+	"sigs.k8s.io/cluster-api-provider-azure/azure"
 )
 
-func validateAzureClusterIdentity(c *infrav1.AzureClusterIdentity) (admission.Warnings, error) {
+func validateAzureClusterIdentity(old, c *infrav1.AzureClusterIdentity) (admission.Warnings, error) {
 	var allErrs field.ErrorList
+	var warnings admission.Warnings
 	if c.Spec.Type != infrav1.UserAssignedMSI && c.Spec.ResourceID != "" { //nolint:staticcheck
 		allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "resourceID"), c.Spec.ResourceID)) //nolint:staticcheck
 	}
@@ -43,8 +45,21 @@ func validateAzureClusterIdentity(c *infrav1.AzureClusterIdentity) (admission.Wa
 			allErrs = append(allErrs, field.Forbidden(field.NewPath("spec", "certPath"), "cannot be set when type is AzureCLI"))
 		}
 	}
-	if len(allErrs) == 0 {
-		return nil, nil
+	if c.Spec.Type != infrav1.AzureCLI && c.Spec.CertPath != "" {
+		if err := azure.ValidateIdentityCertPath(c.Spec.CertPath); err != nil {
+			// Reject new or changed paths. An unchanged path stored before this
+			// check existed only warns, so the object can still be edited, for
+			// example to switch to spec.clientSecret. The controllers refuse to
+			// read it either way.
+			if old != nil && old.Spec.CertPath == c.Spec.CertPath {
+				warnings = append(warnings, fmt.Sprintf("spec.certPath: %v; the controller will not read this file", err))
+			} else {
+				allErrs = append(allErrs, field.Invalid(field.NewPath("spec", "certPath"), c.Spec.CertPath, err.Error()))
+			}
+		}
 	}
-	return nil, apierrors.NewInvalid(infrav1.GroupVersion.WithKind(infrav1.AzureClusterIdentityKind).GroupKind(), c.Name, allErrs)
+	if len(allErrs) == 0 {
+		return warnings, nil
+	}
+	return warnings, apierrors.NewInvalid(infrav1.GroupVersion.WithKind(infrav1.AzureClusterIdentityKind).GroupKind(), c.Name, allErrs)
 }
