@@ -20,6 +20,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -35,8 +36,10 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-azure/azure"
@@ -120,6 +123,11 @@ func TestASOSecretReconcile(t *testing.T) {
 				"AZURE_CLIENT_CERTIFICATE_PASSWORD": password,
 			}
 		})
+	}
+	// issuerRecorded marks an ASO secret as issued by the identity the tests reference, as CAPZ records
+	// it. A Secret without it predates that and is withdrawn when CAPZ can't rewrite it.
+	issuerRecorded := func(s *corev1.Secret) {
+		s.Annotations = map[string]string{asoSecretIdentityAnnotation: "default/my-azure-cluster-identity"}
 	}
 	certPathIdentity := func(certPath string) *infrav1.AzureClusterIdentity {
 		return getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
@@ -405,7 +413,7 @@ func TestASOSecretReconcile(t *testing.T) {
 			objects: []runtime.Object{
 				getASOAzureCluster(identityRef),
 				certPathIdentity(filepath.Join(allowedCertDir, "missing.pem")),
-				certASOSecret(testCert, []byte("")),
+				withChanges(certASOSecret(testCert, []byte("")), issuerRecorded),
 				defaultCluster,
 			},
 			certDirs:  []string{allowedCertDir},
@@ -418,14 +426,14 @@ func TestASOSecretReconcile(t *testing.T) {
 			objects: []runtime.Object{
 				getASOAzureCluster(identityRef),
 				certPathIdentity(outsideCertPath),
-				staleCertSecret(),
+				staleCertSecret(issuerRecorded),
 				getASOCluster(func(c *clusterv1.Cluster) {
 					c.Spec.Paused = ptr.To(true)
 				}),
 			},
+			// CAPZ doesn't issue credentials for a paused cluster, so it doesn't read certPath yet.
 			certDirs:     []string{allowedCertDir},
-			err:          "is not inside a directory allowed by --identity-cert-path-allowed-dirs",
-			event:        "CertPathNotAllowed",
+			event:        "ClusterPaused",
 			staleContent: true,
 			asoSecret:    staleCertSecret(),
 		},
@@ -738,8 +746,7 @@ func TestASOSecretReconcile(t *testing.T) {
 }
 
 // TestCreateSecretFromClusterIdentityCertPathNotAllowed checks the ASO secret
-// read site on its own. Reconcile also fails earlier, while building the
-// cluster scope, so this guards the copy into the Secret if that changes.
+// read site on its own: it's what keeps the file out of the Secret.
 func TestCreateSecretFromClusterIdentityCertPathNotAllowed(t *testing.T) {
 	g := NewWithT(t)
 	scheme := runtime.NewScheme()
@@ -769,7 +776,7 @@ func TestCreateSecretFromClusterIdentityCertPathNotAllowed(t *testing.T) {
 			}
 			secret, err := reconciler.createSecretFromClusterIdentity(t.Context(),
 				&corev1.ObjectReference{Name: identity.Name, Namespace: identity.Namespace},
-				getASOCluster(), scope.AzureClients{})
+				getASOCluster(), "fooSubscription")
 			g.Expect(errors.Is(err, azure.ErrCertPathNotAllowed)).To(BeTrue(), "got %v", err)
 			g.Expect(secret).To(BeNil())
 		})
@@ -862,6 +869,8 @@ func getASOAzureClusterIdentity(changes ...func(identity *infrav1.AzureClusterId
 		Spec: infrav1.AzureClusterIdentitySpec{
 			ClientID: "fooClient",
 			TenantID: "fooTenant",
+
+			AllowedNamespaces: &infrav1.AllowedNamespaces{},
 		},
 	}
 
@@ -891,6 +900,14 @@ func getASOAzureClusterIdentitySecret(changes ...func(secret *corev1.Secret)) *c
 }
 
 func getASOSecret(cluster client.Object, changes ...func(secret *corev1.Secret)) *corev1.Secret {
+	// Owner references always carry the owner's real kind, which typed fixtures don't have in TypeMeta.
+	ownerScheme := runtime.NewScheme()
+	_ = infrav1.AddToScheme(ownerScheme)
+	_ = clusterv1.AddToScheme(ownerScheme)
+	ownerGVK, err := apiutil.GVKForObject(cluster, ownerScheme)
+	if err != nil {
+		panic(err)
+	}
 	input := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "my-cluster-aso-secret",
@@ -900,8 +917,8 @@ func getASOSecret(cluster client.Object, changes ...func(secret *corev1.Secret))
 			},
 			OwnerReferences: []metav1.OwnerReference{
 				{
-					APIVersion: cluster.GetObjectKind().GroupVersionKind().GroupVersion().String(),
-					Kind:       cluster.GetObjectKind().GroupVersionKind().Kind,
+					APIVersion: ownerGVK.GroupVersion().String(),
+					Kind:       ownerGVK.Kind,
 					Name:       cluster.GetName(),
 					UID:        cluster.GetUID(),
 					Controller: ptr.To(true),
@@ -953,10 +970,374 @@ func TestDeleteOwnedASOSecretPreconditions(t *testing.T) {
 		Build()
 
 	reconciler := &ASOSecretReconciler{Client: kubeClient}
-	err := reconciler.deleteOwnedASOSecret(t.Context(), getASOCluster(), asoSecretOwnerRef(azureCluster))
+	ownerRef, err := asoSecretOwnerRef(azureCluster, scheme)
+	g.Expect(err).NotTo(HaveOccurred())
+	err = reconciler.deleteOwnedASOSecret(t.Context(), getASOCluster(), ownerRef)
 	g.Expect(apierrors.IsConflict(errors.Cause(err))).To(BeTrue(), "got %v", err)
 
 	remaining := &corev1.Secret{}
 	g.Expect(kubeClient.Get(t.Context(), client.ObjectKeyFromObject(asoSecret), remaining)).To(Succeed())
 	g.Expect(remaining.Data).To(HaveKey("user"))
+}
+
+func TestASOSecretReconcileAllowedNamespaces(t *testing.T) {
+	const (
+		clusterNS  = "default"
+		identityNS = "identity-ns"
+	)
+	t.Setenv("AZURE_SUBSCRIPTION_ID", "fooSubscription")
+
+	scheme := runtime.NewScheme()
+	_ = clusterv1.AddToScheme(scheme)
+	_ = infrav1.AddToScheme(scheme)
+	_ = clientgoscheme.AddToScheme(scheme)
+
+	certPEM, err := os.ReadFile("../test/setup/certificate")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	owners := map[string]func() client.Object{
+		infrav1.AzureClusterKind: func() client.Object {
+			return getASOAzureCluster()
+		},
+		infrav1.AzureManagedControlPlaneKind: func() client.Object {
+			return getASOAzureManagedControlPlane(func(c *infrav1.AzureManagedControlPlane) {
+				c.Spec.SubscriptionID = "123"
+			})
+		},
+	}
+	setIdentityRef := func(o client.Object, ref *corev1.ObjectReference) {
+		switch o := o.(type) {
+		case *infrav1.AzureCluster:
+			o.Spec.IdentityRef = ref
+		case *infrav1.AzureManagedControlPlane:
+			o.Spec.IdentityRef = ref
+		}
+	}
+	// Identity types for which CAPZ copies credentials into an ASO secret.
+	copyingTypes := []infrav1.IdentityType{
+		infrav1.ServicePrincipal,
+		infrav1.ManualServicePrincipal,
+		infrav1.ServicePrincipalCertificate,
+		infrav1.WorkloadIdentity,
+		infrav1.UserAssignedMSI,
+	}
+	// The denial must not depend on the identity type.
+	allTypes := append(append([]infrav1.IdentityType{}, copyingTypes...), infrav1.UserAssignedIdentityCredential)
+
+	newIdentity := func(idType infrav1.IdentityType, namespace string, allowed *infrav1.AllowedNamespaces) (*infrav1.AzureClusterIdentity, *corev1.Secret) {
+		identity := getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
+			identity.Namespace = namespace
+			identity.Spec.Type = idType
+			identity.Spec.AllowedNamespaces = allowed
+			if idType == infrav1.ServicePrincipal || idType == infrav1.ManualServicePrincipal || idType == infrav1.ServicePrincipalCertificate {
+				identity.Spec.ClientSecret = corev1.SecretReference{Name: "fooSecret", Namespace: namespace}
+			}
+		})
+		secret := getASOAzureClusterIdentitySecret(func(s *corev1.Secret) {
+			s.Namespace = namespace
+			if idType == infrav1.ServicePrincipalCertificate {
+				s.Data = map[string][]byte{"clientSecret": certPEM, "certificate": certPEM, "password": {}}
+			}
+		})
+		return identity, secret
+	}
+
+	type result struct {
+		err               error
+		asoSecret         *corev1.Secret
+		identitySecretGet int
+		namespaceGet      int
+		events            []string
+	}
+	reconcileWith := func(t *testing.T, ownerObj client.Object, namespaceErr error, objs ...client.Object) result {
+		t.Helper()
+		var res result
+		kubeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(objs...).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					switch obj.(type) {
+					case *corev1.Secret:
+						if key.Name == "fooSecret" {
+							res.identitySecretGet++
+						}
+					case *corev1.Namespace:
+						res.namespaceGet++
+						if namespaceErr != nil {
+							return namespaceErr
+						}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}).
+			Build()
+		recorder := record.NewFakeRecorder(128)
+		reconciler := &ASOSecretReconciler{
+			Client:          kubeClient,
+			Recorder:        recorder,
+			CredentialCache: azure.NewCredentialCache(),
+		}
+		_, res.err = reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ownerObj)})
+
+		asoSecret := &corev1.Secret{}
+		if err := kubeClient.Get(t.Context(), client.ObjectKey{Namespace: clusterNS, Name: "my-cluster-aso-secret"}, asoSecret); err == nil {
+			res.asoSecret = asoSecret
+		} else if !apierrors.IsNotFound(err) {
+			t.Fatal(err)
+		}
+		close(recorder.Events)
+		for e := range recorder.Events {
+			res.events = append(res.events, e)
+		}
+		return res
+	}
+
+	for ownerKind, newOwner := range owners {
+		for _, idType := range copyingTypes {
+			t.Run(ownerKind+"/"+string(idType)+"/same namespace allowed", func(t *testing.T) {
+				g := NewWithT(t)
+				owner := newOwner()
+				setIdentityRef(owner, &corev1.ObjectReference{Name: "my-azure-cluster-identity"})
+				identity, secret := newIdentity(idType, clusterNS, &infrav1.AllowedNamespaces{NamespaceList: []string{clusterNS}})
+
+				res := reconcileWith(t, owner, nil, owner, identity, secret, getASOCluster())
+				g.Expect(res.err).NotTo(HaveOccurred())
+				g.Expect(res.asoSecret).NotTo(BeNil())
+				g.Expect(res.asoSecret.Data).To(HaveKeyWithValue("AZURE_CLIENT_ID", []byte("fooClient")))
+			})
+
+			t.Run(ownerKind+"/"+string(idType)+"/cross namespace allowed", func(t *testing.T) {
+				g := NewWithT(t)
+				owner := newOwner()
+				setIdentityRef(owner, &corev1.ObjectReference{Name: "my-azure-cluster-identity", Namespace: identityNS})
+				identity, secret := newIdentity(idType, identityNS, &infrav1.AllowedNamespaces{NamespaceList: []string{clusterNS}})
+
+				res := reconcileWith(t, owner, nil, owner, identity, secret, getASOCluster())
+				g.Expect(res.err).NotTo(HaveOccurred())
+				g.Expect(res.asoSecret).NotTo(BeNil())
+				g.Expect(res.asoSecret.Data).To(HaveKeyWithValue("AZURE_CLIENT_ID", []byte("fooClient")))
+			})
+		}
+
+		for _, idType := range allTypes {
+			t.Run(ownerKind+"/"+string(idType)+"/cross namespace denied before any credential read", func(t *testing.T) {
+				g := NewWithT(t)
+				owner := newOwner()
+				setIdentityRef(owner, &corev1.ObjectReference{Name: "my-azure-cluster-identity", Namespace: identityNS})
+				identity, secret := newIdentity(idType, identityNS, &infrav1.AllowedNamespaces{NamespaceList: []string{"other"}})
+
+				res := reconcileWith(t, owner, nil, owner, identity, secret, getASOCluster())
+				g.Expect(errors.Is(res.err, scope.ErrNamespaceNotAllowedByIdentity)).To(BeTrue(), "unexpected error: %v", res.err)
+				g.Expect(res.identitySecretGet).To(BeZero())
+				g.Expect(res.asoSecret).To(BeNil())
+				g.Expect(res.events).To(BeEmpty(), "there was no Secret to revoke; the owner's condition reports the denial")
+			})
+
+			t.Run(ownerKind+"/"+string(idType)+"/revoked reference deletes the CAPZ-owned ASO secret", func(t *testing.T) {
+				g := NewWithT(t)
+				owner := newOwner()
+				setIdentityRef(owner, &corev1.ObjectReference{Name: "my-azure-cluster-identity", Namespace: identityNS})
+				// The identity used to allow the cluster namespace; it has since been removed.
+				identity, secret := newIdentity(idType, identityNS, &infrav1.AllowedNamespaces{NamespaceList: []string{"other"}})
+				previous := getASOSecret(owner, func(s *corev1.Secret) {
+					s.Data["AZURE_CLIENT_ID"] = []byte("fooClient")
+					s.Data["AZURE_CLIENT_SECRET"] = []byte("fooSecret")
+				})
+
+				res := reconcileWith(t, owner, nil, owner, identity, secret, previous, getASOCluster())
+				g.Expect(errors.Is(res.err, scope.ErrNamespaceNotAllowedByIdentity)).To(BeTrue(), "unexpected error: %v", res.err)
+				g.Expect(res.identitySecretGet).To(BeZero())
+				g.Expect(res.asoSecret).To(BeNil(), "no usable ASO credential secret may remain")
+				g.Expect(res.events).To(ContainElement(ContainSubstring("Deleted ASO credential secret")))
+			})
+		}
+	}
+
+	t.Run("nil allowedNamespaces denies a same-namespace reference and revokes", func(t *testing.T) {
+		g := NewWithT(t)
+		owner := getASOAzureCluster(func(c *infrav1.AzureCluster) {
+			c.Spec.IdentityRef = &corev1.ObjectReference{Name: "my-azure-cluster-identity"}
+		})
+		identity, secret := newIdentity(infrav1.ServicePrincipal, clusterNS, nil)
+
+		res := reconcileWith(t, owner, nil, owner, identity, secret, getASOSecret(owner), getASOCluster())
+		g.Expect(errors.Is(res.err, scope.ErrNamespaceNotAllowedByIdentity)).To(BeTrue(), "unexpected error: %v", res.err)
+		g.Expect(res.asoSecret).To(BeNil())
+	})
+
+	t.Run("revocation also applies to a paused cluster", func(t *testing.T) {
+		g := NewWithT(t)
+		owner := getASOAzureCluster(func(c *infrav1.AzureCluster) {
+			c.Spec.IdentityRef = &corev1.ObjectReference{Name: "my-azure-cluster-identity", Namespace: identityNS}
+		})
+		identity, secret := newIdentity(infrav1.ServicePrincipal, identityNS, &infrav1.AllowedNamespaces{NamespaceList: []string{"other"}})
+		paused := getASOCluster(func(c *clusterv1.Cluster) { c.Spec.Paused = ptr.To(true) })
+
+		res := reconcileWith(t, owner, nil, owner, identity, secret, getASOSecret(owner), paused)
+		g.Expect(errors.Is(res.err, scope.ErrNamespaceNotAllowedByIdentity)).To(BeTrue(), "unexpected error: %v", res.err)
+		g.Expect(res.asoSecret).To(BeNil())
+	})
+
+	t.Run("denial never deletes a user-owned Secret with the ASO secret name", func(t *testing.T) {
+		g := NewWithT(t)
+		owner := getASOAzureCluster(func(c *infrav1.AzureCluster) {
+			c.Spec.IdentityRef = &corev1.ObjectReference{Name: "my-azure-cluster-identity", Namespace: identityNS}
+		})
+		identity, secret := newIdentity(infrav1.ServicePrincipal, identityNS, &infrav1.AllowedNamespaces{NamespaceList: []string{"other"}})
+		userSecret := getASOSecret(owner, func(s *corev1.Secret) {
+			// The CAPZ label alone, without CAPZ's controller owner reference, isn't ownership.
+			s.OwnerReferences = nil
+			s.Data = map[string][]byte{"AZURE_SUBSCRIPTION_ID": []byte("user")}
+		})
+
+		res := reconcileWith(t, owner, nil, owner, identity, secret, userSecret, getASOCluster())
+		g.Expect(errors.Is(res.err, scope.ErrNamespaceNotAllowedByIdentity)).To(BeTrue(), "unexpected error: %v", res.err)
+		g.Expect(res.asoSecret).NotTo(BeNil())
+		g.Expect(res.asoSecret.Data).To(Equal(userSecret.Data))
+		g.Expect(res.events).To(ConsistOf(ContainSubstring("Secret my-cluster-aso-secret is not owned by CAPZ and was left in place")))
+	})
+
+	t.Run("a failure to evaluate allowedNamespaces does not revoke", func(t *testing.T) {
+		owner := getASOAzureCluster(func(c *infrav1.AzureCluster) {
+			c.Spec.IdentityRef = &corev1.ObjectReference{Name: "my-azure-cluster-identity", Namespace: identityNS}
+		})
+		identity, secret := newIdentity(infrav1.ServicePrincipal, identityNS, &infrav1.AllowedNamespaces{
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}},
+		})
+		fixtures := map[string]*corev1.Secret{
+			// Records its issuer, so it's judged by that issuer.
+			"Secret with a recorded issuer": getASOSecret(owner, func(s *corev1.Secret) {
+				s.Annotations = map[string]string{asoSecretIdentityAnnotation: identityNS + "/my-azure-cluster-identity"}
+			}),
+			// Written before CAPZ recorded issuers: withdrawing it waits until revocation can be decided.
+			"Secret without a recorded issuer": getASOSecret(owner),
+		}
+		for name, asoSecret := range fixtures {
+			t.Run(name, func(t *testing.T) {
+				g := NewWithT(t)
+				res := reconcileWith(t, owner, errors.New("get failed"), owner, identity, secret, asoSecret, getASOCluster())
+				g.Expect(res.err).To(MatchError(ContainSubstring("get failed")))
+				g.Expect(errors.Is(res.err, scope.ErrNamespaceNotAllowedByIdentity)).To(BeFalse())
+				g.Expect(res.namespaceGet).To(BeNumerically(">", 0), "the failure must come from evaluating allowedNamespaces")
+				g.Expect(res.identitySecretGet).To(BeZero())
+				g.Expect(res.asoSecret).NotTo(BeNil())
+				g.Expect(res.events).To(BeEmpty())
+			})
+		}
+	})
+}
+
+func TestAzureClusterIdentityToASOSecretOwners(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = infrav1.AddToScheme(scheme)
+
+	identity := &infrav1.AzureClusterIdentity{ObjectMeta: metav1.ObjectMeta{Name: "id", Namespace: "identity-ns"}}
+	azureCluster := func(name, namespace string, ref *corev1.ObjectReference, labels, annotations map[string]string) *infrav1.AzureCluster {
+		ac := &infrav1.AzureCluster{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: labels, Annotations: annotations}}
+		ac.Spec.IdentityRef = ref
+		return ac
+	}
+	controlPlane := func(name, namespace string, ref *corev1.ObjectReference, labels map[string]string) *infrav1.AzureManagedControlPlane {
+		cp := &infrav1.AzureManagedControlPlane{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: labels}}
+		cp.Spec.IdentityRef = ref
+		return cp
+	}
+	watchLabel := map[string]string{clusterv1.WatchLabel: "shard"}
+	objs := []client.Object{
+		azureCluster("cross-ns", "ns1", &corev1.ObjectReference{Name: "id", Namespace: "identity-ns"}, watchLabel, nil),
+		azureCluster("same-ns-default", "identity-ns", &corev1.ObjectReference{Name: "id"}, nil, nil),
+		azureCluster("other-identity", "identity-ns", &corev1.ObjectReference{Name: "other", Namespace: "identity-ns"}, nil, nil),
+		azureCluster("same-name-other-ns", "ns1", &corev1.ObjectReference{Name: "id"}, nil, nil),
+		azureCluster("no-ref", "ns1", nil, nil, nil),
+		azureCluster("external", "ns1", &corev1.ObjectReference{Name: "id", Namespace: "identity-ns"}, nil, map[string]string{clusterv1.ManagedByAnnotation: ""}),
+		controlPlane("cp-cross-ns", "ns2", &corev1.ObjectReference{Name: "id", Namespace: "identity-ns"}, nil),
+		controlPlane("cp-other", "ns2", &corev1.ObjectReference{Name: "other", Namespace: "identity-ns"}, nil),
+	}
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+
+	g := NewWithT(t)
+	reconciler := &ASOSecretReconciler{Client: kubeClient}
+	g.Expect(reconciler.azureClusterIdentityToASOSecretOwners(t.Context(), identity)).To(ConsistOf(
+		reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ns1", Name: "cross-ns"}},
+		reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "identity-ns", Name: "same-ns-default"}},
+		// Externally managed owners are mapped too: CAPZ still revokes their credentials.
+		reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ns1", Name: "external"}},
+		reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ns2", Name: "cp-cross-ns"}},
+	))
+
+	reconciler.WatchFilterValue = "shard"
+	g.Expect(reconciler.azureClusterIdentityToASOSecretOwners(t.Context(), identity)).To(ConsistOf(
+		reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ns1", Name: "cross-ns"}},
+	))
+}
+
+func TestASOSecretsIssuedByIdentityAndInNamespace(t *testing.T) {
+	g := NewWithT(t)
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+
+	aso := func(name, namespace, issuer, ownerKind, ownerAPIVersion string) *corev1.Secret {
+		clusterName := strings.TrimSuffix(name, asoSecretSuffix)
+		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: namespace,
+			Labels:      map[string]string{clusterName: string(infrav1.ResourceLifecycleOwned)},
+			Annotations: map[string]string{asoSecretIdentityAnnotation: issuer},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: ownerAPIVersion, Kind: ownerKind, Name: "owner", Controller: ptr.To(true),
+			}},
+		}}
+	}
+	infra := infrav1.GroupVersion.String()
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		// Issued by the identity, for an owner that may now reference another identity or Cluster.
+		aso("old-cluster-aso-secret", "ns3", "identity-ns/id", infrav1.AzureManagedControlPlaneKind, infra),
+		aso("other-aso-secret", "ns3", "identity-ns/other", infrav1.AzureClusterKind, infra),
+		aso("foreign-aso-secret", "ns3", "identity-ns/id", "ConfigMap", "v1"),
+		aso("elsewhere-aso-secret", "ns4", "identity-ns/id", infrav1.AzureClusterKind, infra),
+		// Written before CAPZ recorded issuers, so it may hold this identity's credential.
+		aso("legacy-aso-secret", "ns5", "", infrav1.AzureClusterKind, infra),
+		// Not a CAPZ ASO credential Secret.
+		aso("foreign-legacy-aso-secret", "ns5", "", "ConfigMap", "v1"),
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: "ns5"}},
+	).WithIndex(&corev1.Secret{}, asoSecretIdentityIndex, asoSecretIdentityIndexFunc).Build()
+	reconciler := &ASOSecretReconciler{Client: kubeClient, secretCache: kubeClient}
+
+	identity := &infrav1.AzureClusterIdentity{ObjectMeta: metav1.ObjectMeta{Name: "id", Namespace: "identity-ns"}}
+	g.Expect(reconciler.azureClusterIdentityToIssuedASOSecrets(t.Context(), identity)).To(ConsistOf(
+		reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ns3", Name: "old-cluster-aso-secret"}},
+		reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ns4", Name: "elsewhere-aso-secret"}},
+		reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ns5", Name: "legacy-aso-secret"}},
+	))
+	g.Expect(reconciler.namespaceToIssuedASOSecrets(t.Context(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "ns3"}})).To(ConsistOf(
+		reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ns3", Name: "old-cluster-aso-secret"}},
+		reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "ns3", Name: "other-aso-secret"}},
+	))
+}
+
+func TestNamespaceToASOSecretOwners(t *testing.T) {
+	g := NewWithT(t)
+	scheme := runtime.NewScheme()
+	_ = infrav1.AddToScheme(scheme)
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&infrav1.AzureCluster{ObjectMeta: metav1.ObjectMeta{Name: "ac", Namespace: "team-a"}},
+		&infrav1.AzureManagedControlPlane{ObjectMeta: metav1.ObjectMeta{Name: "cp", Namespace: "team-a"}},
+		&infrav1.AzureCluster{ObjectMeta: metav1.ObjectMeta{Name: "elsewhere", Namespace: "team-b"}},
+	).Build()
+
+	reconciler := &ASOSecretReconciler{Client: kubeClient}
+	g.Expect(reconciler.namespaceToASOSecretOwners(t.Context(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}})).To(ConsistOf(
+		reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "ac"}},
+		reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "cp"}},
+	))
+}
+
+// withChanges applies changes to secret and returns it.
+func withChanges(secret *corev1.Secret, changes ...func(*corev1.Secret)) *corev1.Secret {
+	for _, change := range changes {
+		change(secret)
+	}
+	return secret
 }
