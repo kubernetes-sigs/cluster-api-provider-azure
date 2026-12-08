@@ -21,14 +21,19 @@
 # kuberay-operator Helm chart. Writes one JUnit file per suite to ARTIFACTS and
 # exits non-zero if any suite fails.
 #
+# KUBERAY_COMPAT_KUBERAY_VERSION must be a released KubeRay version (e.g. 1.7.0): the script clones
+# tag v<version> for the tests and installs that version of the published chart. This doesn't work
+# against KubeRay master or other branches, which have no matching tag or published chart.
+#
 # Called by the [KubeRay-Compat] e2e spec (test/e2e/azure_kuberay_compat.go). It can
 # also be run directly against an existing cluster:
 #   KUBECONFIG=<path> KUBERAY_COMPAT_KUBERAY_VERSION=1.7.0 \
 #   KUBERAY_COMPAT_RAY_IMAGE=rayproject/ray:2.58.0 ./scripts/kuberay-compat.sh
 #
-# Patches in scripts/kuberay-compat-patches/v<version>/ are applied to the upstream checkout
-# before the suites run; each patch header explains why it's needed. Set
-# KUBERAY_COMPAT_APPLY_PATCHES=false to run the unmodified upstream tests.
+# The operator's feature gates come from scripts/kuberay-compat-values/v<major.minor>.yaml, which
+# copies the gates upstream CI enables for that release, or from the chart's defaults if there's no
+# file for the version. Set KUBERAY_COMPAT_FEATURE_GATES to a comma-separated list of Name or
+# Name=true|false to replace the whole feature gate list for one run.
 
 set -o errexit
 set -o nounset
@@ -37,16 +42,43 @@ set -o pipefail
 REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 : "${KUBECONFIG:?KUBECONFIG must point at the cluster to test}"
-KUBERAY_VERSION="${KUBERAY_COMPAT_KUBERAY_VERSION:?KUBERAY_COMPAT_KUBERAY_VERSION must be set, e.g. 1.7.0}"
+KUBERAY_VERSION="${KUBERAY_COMPAT_KUBERAY_VERSION:?KUBERAY_COMPAT_KUBERAY_VERSION must be set to a released KubeRay version, e.g. 1.7.0}"
 RAY_IMAGE="${KUBERAY_COMPAT_RAY_IMAGE:-}"
 SUITES="${KUBERAY_COMPAT_SUITES:-}"
+FEATURE_GATES="${KUBERAY_COMPAT_FEATURE_GATES:-}"
 ARTIFACTS="${ARTIFACTS:-${REPO_ROOT}/_artifacts}"
 LOG_DIR="${KUBERAY_COMPAT_LOG_DIR:-${ARTIFACTS}/kuberay-compat}"
 KUBERAY_REPO="${KUBERAY_COMPAT_REPO:-https://github.com/kuberay-project/kuberay.git}"
 KUBERAY_HELM_REPO="${KUBERAY_COMPAT_HELM_REPO:-https://ray-project.github.io/kuberay-helm/}"
-APPLY_PATCHES="${KUBERAY_COMPAT_APPLY_PATCHES:-true}"
-PATCH_DIR="${REPO_ROOT}/scripts/kuberay-compat-patches/v${KUBERAY_VERSION}"
 OPERATOR_NAMESPACE="default"
+
+# Upstream CI enables alpha feature gates through its kustomize overlay, and its Helm test values
+# don't always match it. Install with a checked-in copy of the CI gate list for this minor version.
+# When adding a v<major.minor>.yaml, copy the gates from that tag's
+# ray-operator/config/overlays/test-overrides/deployment-override.yaml and any related settings
+# (e.g. nodeEventForwarder) from its .buildkite/values-kuberay-operator-override.yaml.
+# Versions without a checked-in file (e.g. a new release or RC) install with the chart's default
+# gates, so gate-dependent tests may fail; set KUBERAY_COMPAT_FEATURE_GATES to the full gate list
+# for those jobs.
+VALUES_FILE="${REPO_ROOT}/scripts/kuberay-compat-values/v$(cut -d. -f1,2 <<<"${KUBERAY_VERSION}").yaml"
+
+# Helm replaces lists from later values files, so this replaces the whole featureGates list from
+# VALUES_FILE, or the chart's defaults if there's no file.
+GATE_VALUES=""
+if [[ -n "${FEATURE_GATES}" ]]; then
+  GATE_VALUES="featureGates:"
+  IFS=',' read -r -a gates <<<"${FEATURE_GATES}"
+  for gate in "${gates[@]}"; do
+    name="${gate%%=*}"
+    enabled=true
+    [[ "${gate}" == *=* ]] && enabled="${gate#*=}"
+    if [[ ! "${name}" =~ ^[A-Za-z0-9]+$ || ! "${enabled}" =~ ^(true|false)$ ]]; then
+      echo "Invalid feature gate '${gate}' in KUBERAY_COMPAT_FEATURE_GATES; use Name or Name=true|false" >&2
+      exit 1
+    fi
+    GATE_VALUES+=$'\n'"  - name: ${name}"$'\n'"    enabled: ${enabled}"
+  done
+fi
 
 # name|go test timeout|go test args, mirroring the jobs in .buildkite/test-e2e.yml at v1.7.x.
 # Upstream runs every job on its own Kind cluster; here all suites share one cluster, so
@@ -150,25 +182,29 @@ kubectl version
 git clone --quiet --depth 1 --branch "v${KUBERAY_VERSION}" "${KUBERAY_REPO}" "${WORK_DIR}/kuberay"
 SRC="${WORK_DIR}/kuberay/ray-operator"
 
-if [[ "${APPLY_PATCHES}" == "true" && -d "${PATCH_DIR}" ]]; then
-  for patch in "${PATCH_DIR}"/*.patch; do
-    [[ -e "${patch}" ]] || continue
-    echo "Applying ${patch#"${REPO_ROOT}/"} to the upstream tests"
-    git -C "${WORK_DIR}/kuberay" apply --verbose "${patch}"
-  done
-  git -C "${WORK_DIR}/kuberay" diff > "${LOG_DIR}/upstream-patches.diff"
-fi
-
 # Upstream installs cert-manager before the operator for the mTLS job.
 if suite_selected mtls; then
   make --directory="${SRC}" certmanager
+fi
+
+helm_values=()
+if [[ -f "${VALUES_FILE}" ]]; then
+  helm_values+=(--values "${VALUES_FILE}")
+elif [[ -n "${GATE_VALUES}" ]]; then
+  echo "Warning: no ${VALUES_FILE#"${REPO_ROOT}/"}; using only KUBERAY_COMPAT_FEATURE_GATES"
+else
+  echo "Warning: no ${VALUES_FILE#"${REPO_ROOT}/"}; using the chart's default feature gates"
+fi
+if [[ -n "${GATE_VALUES}" ]]; then
+  printf '%s\n' "${GATE_VALUES}" > "${WORK_DIR}/feature-gates.yaml"
+  helm_values+=(--values "${WORK_DIR}/feature-gates.yaml")
 fi
 
 helm upgrade --install kuberay-operator kuberay-operator \
   --repo "${KUBERAY_HELM_REPO}" \
   --version "${KUBERAY_VERSION}" \
   --namespace "${OPERATOR_NAMESPACE}" \
-  --values "${WORK_DIR}/kuberay/.buildkite/values-kuberay-operator-override.yaml" \
+  ${helm_values[@]+"${helm_values[@]}"} \
   --wait --timeout 10m
 
 # TestRayJobSidecarMode finds the operator by this Deployment label. Upstream's kustomize
