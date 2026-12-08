@@ -313,6 +313,8 @@ func getReadyMachinePoolMachineClusterObjects(ampmIsDeleting bool, ampmProvision
 				Namespace: "default",
 			},
 			TenantID: "fake-tenantid",
+
+			AllowedNamespaces: &infrav1.AllowedNamespaces{},
 		},
 	}
 
@@ -453,6 +455,8 @@ func getDeletingMachinePoolObjects() []client.Object {
 				Namespace: "default",
 			},
 			TenantID: "fake-tenantid",
+
+			AllowedNamespaces: &infrav1.AllowedNamespaces{},
 		},
 	}
 

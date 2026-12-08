@@ -30,9 +30,12 @@ import (
 	"github.com/pkg/errors"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-azure/azure"
@@ -582,7 +585,13 @@ func TestGetTokenCredential(t *testing.T) {
 			g := NewWithT(t)
 			initObjects := []runtime.Object{tt.cluster}
 			if tt.identity != nil {
-				initObjects = append(initObjects, tt.identity)
+				identity := tt.identity.DeepCopy()
+				// These cases exercise credential creation for an identity that allows the cluster
+				// namespace; allowedNamespaces enforcement is covered by TestNewAzureCredentialsProviderAllowedNamespaces.
+				if identity.Spec.AllowedNamespaces == nil {
+					identity.Spec.AllowedNamespaces = &infrav1.AllowedNamespaces{}
+				}
+				initObjects = append(initObjects, identity)
 			}
 			if tt.secret != nil {
 				initObjects = append(initObjects, tt.secret)
@@ -645,10 +654,11 @@ func TestGetTokenCredentialCertPathNotAllowed(t *testing.T) {
 			identity := &infrav1.AzureClusterIdentity{
 				ObjectMeta: metav1.ObjectMeta{Name: "cert-identity", Namespace: "default"},
 				Spec: infrav1.AzureClusterIdentitySpec{
-					Type:     infrav1.ServicePrincipalCertificate,
-					TenantID: fakeTenantID,
-					ClientID: fakeClientID,
-					CertPath: tt.certPath,
+					Type:              infrav1.ServicePrincipalCertificate,
+					TenantID:          fakeTenantID,
+					ClientID:          fakeClientID,
+					CertPath:          tt.certPath,
+					AllowedNamespaces: &infrav1.AllowedNamespaces{},
 				},
 			}
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(identity).Build()
@@ -664,6 +674,200 @@ func TestGetTokenCredentialCertPathNotAllowed(t *testing.T) {
 			g.Expect(err.Error()).NotTo(ContainSubstring(secretContent))
 		})
 	}
+}
+
+func TestNewAzureCredentialsProviderAllowedNamespaces(t *testing.T) {
+	const (
+		clusterNS  = "cluster-ns"
+		identityNS = "identity-ns"
+		secretName = "identity-secret"
+	)
+
+	identityTypes := []infrav1.IdentityType{
+		infrav1.WorkloadIdentity,
+		infrav1.ServicePrincipal,
+		infrav1.ManualServicePrincipal,
+		infrav1.ServicePrincipalCertificate,
+		infrav1.UserAssignedMSI,
+		infrav1.UserAssignedIdentityCredential,
+	}
+
+	cases := []struct {
+		name              string
+		identityNamespace string
+		allowedNamespaces *infrav1.AllowedNamespaces
+		namespaceLabels   map[string]string
+		namespaceGetErr   error
+		namespaceMissing  bool
+		wantAllowed       bool
+		wantDenied        bool
+	}{
+		{
+			name:              "same namespace, allowed by list",
+			identityNamespace: clusterNS,
+			allowedNamespaces: &infrav1.AllowedNamespaces{NamespaceList: []string{clusterNS}},
+			wantAllowed:       true,
+		},
+		{
+			name:              "same namespace, allowed by empty allowedNamespaces",
+			identityNamespace: "",
+			allowedNamespaces: &infrav1.AllowedNamespaces{},
+			wantAllowed:       true,
+		},
+		{
+			name:              "same namespace, denied when allowedNamespaces is nil",
+			identityNamespace: clusterNS,
+			allowedNamespaces: nil,
+			wantDenied:        true,
+		},
+		{
+			name:              "cross namespace, allowed by list",
+			identityNamespace: identityNS,
+			allowedNamespaces: &infrav1.AllowedNamespaces{NamespaceList: []string{clusterNS}},
+			wantAllowed:       true,
+		},
+		{
+			name:              "cross namespace, allowed by selector",
+			identityNamespace: identityNS,
+			allowedNamespaces: &infrav1.AllowedNamespaces{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}}},
+			namespaceLabels:   map[string]string{"team": "a"},
+			wantAllowed:       true,
+		},
+		{
+			name:              "cross namespace, denied by list",
+			identityNamespace: identityNS,
+			allowedNamespaces: &infrav1.AllowedNamespaces{NamespaceList: []string{"other-ns"}},
+			wantDenied:        true,
+		},
+		{
+			name:              "cross namespace, denied by selector",
+			identityNamespace: identityNS,
+			allowedNamespaces: &infrav1.AllowedNamespaces{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}}},
+			namespaceLabels:   map[string]string{"team": "b"},
+			wantDenied:        true,
+		},
+		{
+			name:              "cross namespace, denied by selector when the namespace doesn't exist",
+			identityNamespace: identityNS,
+			allowedNamespaces: &infrav1.AllowedNamespaces{Selector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "team", Operator: metav1.LabelSelectorOpDoesNotExist}}}},
+			namespaceMissing:  true,
+			wantDenied:        true,
+		},
+		{
+			name:              "namespace read failure is an error but not a denial",
+			identityNamespace: identityNS,
+			allowedNamespaces: &infrav1.AllowedNamespaces{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}}},
+			namespaceGetErr:   errors.New("get failed"),
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	_ = infrav1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	for _, idType := range identityTypes {
+		for _, tc := range cases {
+			t.Run(string(idType)+"/"+tc.name, func(t *testing.T) {
+				g := NewWithT(t)
+
+				identityKeyNS := tc.identityNamespace
+				if identityKeyNS == "" {
+					identityKeyNS = clusterNS
+				}
+				identity := &infrav1.AzureClusterIdentity{
+					ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: identityKeyNS},
+					Spec: infrav1.AzureClusterIdentitySpec{
+						Type:              idType,
+						TenantID:          fakeTenantID,
+						ClientID:          fakeClientID,
+						AllowedNamespaces: tc.allowedNamespaces,
+					},
+				}
+				if idType == infrav1.UserAssignedIdentityCredential {
+					// A credentials file the cache would read.
+					credsDir := t.TempDir()
+					identity.Spec.UserAssignedIdentityCredentialsPath = filepath.Join(credsDir, "credentials.json")
+					g.Expect(os.WriteFile(identity.Spec.UserAssignedIdentityCredentialsPath, []byte("{}"), 0o600)).To(Succeed())
+				}
+				if idType == infrav1.ServicePrincipal || idType == infrav1.ManualServicePrincipal || idType == infrav1.ServicePrincipalCertificate {
+					identity.Spec.ClientSecret = corev1.SecretReference{Name: secretName, Namespace: identityKeyNS}
+				}
+				secret := &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: identityKeyNS},
+					Data:       map[string][]byte{"clientSecret": []byte("fooSecret")},
+				}
+				ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: clusterNS, Labels: tc.namespaceLabels}}
+
+				objs := []client.Object{identity, secret}
+				if !tc.namespaceMissing {
+					objs = append(objs, ns)
+				}
+				secretReads, namespaceReads := 0, 0
+				kubeClient := fake.NewClientBuilder().
+					WithScheme(scheme).
+					WithObjects(objs...).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							switch obj.(type) {
+							case *corev1.Secret:
+								secretReads++
+							case *corev1.Namespace:
+								namespaceReads++
+								if tc.namespaceGetErr != nil {
+									return tc.namespaceGetErr
+								}
+							}
+							return c.Get(ctx, key, obj, opts...)
+						},
+					}).
+					Build()
+
+				// The mock fails the test on any credential creation that is not expected below.
+				cache := mock_azure.NewMockCredentialCache(gomock.NewController(t))
+
+				ref := &corev1.ObjectReference{Name: identity.Name, Namespace: tc.identityNamespace}
+				provider, err := NewAzureCredentialsProvider(t.Context(), cache, kubeClient, ref, clusterNS)
+
+				if !tc.wantAllowed {
+					g.Expect(err).To(HaveOccurred())
+					g.Expect(errors.Is(err, ErrNamespaceNotAllowedByIdentity)).To(Equal(tc.wantDenied))
+					if tc.wantDenied {
+						g.Expect(err).To(MatchError(ContainSubstring(`allowedNamespaces doesn't allow namespace "` + clusterNS + `"`)))
+					}
+					g.Expect(provider).To(BeNil())
+					g.Expect(secretReads).To(BeZero(), "no Secret may be read before the allowedNamespaces decision")
+					if tc.namespaceGetErr != nil {
+						g.Expect(err).To(MatchError(ContainSubstring("get failed")))
+						g.Expect(namespaceReads).To(Equal(1), "the failure must come from the Namespace read")
+					}
+					return
+				}
+
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(provider.Identity.Name).To(Equal(identity.Name))
+				cache.EXPECT().GetOrStoreWorkloadIdentity(gomock.Any()).AnyTimes()
+				cache.EXPECT().GetOrStoreClientSecret(fakeTenantID, fakeClientID, "fooSecret", gomock.Any()).AnyTimes()
+				cache.EXPECT().GetOrStoreClientCert(fakeTenantID, fakeClientID, []byte("fooSecret"), gomock.Any(), gomock.Any()).AnyTimes()
+				cache.EXPECT().GetOrStoreManagedIdentity(gomock.Any()).AnyTimes()
+				cache.EXPECT().GetOrStoreUserAssignedManagedIdentityCredentials(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+				_, err = provider.GetTokenCredential(t.Context(), "", "", "")
+				g.Expect(err).NotTo(HaveOccurred())
+			})
+		}
+	}
+}
+
+func TestGetAllowedClusterIdentityPreservesNotFound(t *testing.T) {
+	g := NewWithT(t)
+	scheme := runtime.NewScheme()
+	g.Expect(infrav1.AddToScheme(scheme)).To(Succeed())
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	_, err := GetAllowedClusterIdentity(t.Context(), kubeClient, &corev1.ObjectReference{Name: "missing", Namespace: "identity-ns"}, "cluster-ns")
+	g.Expect(err).To(MatchError(ContainSubstring(`failed to retrieve AzureClusterIdentity external object "identity-ns"/"missing"`)))
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "callers must be able to tell a deleted identity from other failures")
+	g.Expect(errors.Is(err, ErrAzureClusterIdentityNotFound)).To(BeTrue())
+	g.Expect(errors.Is(err, ErrNamespaceNotAllowedByIdentity)).To(BeFalse())
 }
 
 func TestParseCloudType(t *testing.T) {

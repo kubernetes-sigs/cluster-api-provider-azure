@@ -113,6 +113,8 @@ func TestNewClusterScope(t *testing.T) {
 			Type:     infrav1.ServicePrincipal,
 			ClientID: fakeClientID,
 			TenantID: fakeTenantID,
+
+			AllowedNamespaces: &infrav1.AllowedNamespaces{},
 		},
 	}
 	fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
@@ -1486,6 +1488,8 @@ func TestNatGatewaySpecs(t *testing.T) {
 					Type:     infrav1.ServicePrincipal,
 					ClientID: fakeClientID,
 					TenantID: fakeTenantID,
+
+					AllowedNamespaces: &infrav1.AllowedNamespaces{},
 				},
 			}
 			fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
@@ -1885,6 +1889,8 @@ func TestSubnetSpecs(t *testing.T) {
 					Type:     infrav1.ServicePrincipal,
 					ClientID: fakeClientID,
 					TenantID: fakeTenantID,
+
+					AllowedNamespaces: &infrav1.AllowedNamespaces{},
 				},
 			}
 			fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
@@ -2012,6 +2018,8 @@ func TestIsVnetManaged(t *testing.T) {
 					Type:     infrav1.ServicePrincipal,
 					ClientID: fakeClientID,
 					TenantID: fakeTenantID,
+
+					AllowedNamespaces: &infrav1.AllowedNamespaces{},
 				},
 			}
 			fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
@@ -4377,6 +4385,8 @@ func TestPrivateLinks(t *testing.T) {
 					Type:     infrav1.ServicePrincipal,
 					ClientID: fakeClientID,
 					TenantID: fakeTenantID,
+
+					AllowedNamespaces: &infrav1.AllowedNamespaces{},
 				},
 			}
 			fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
