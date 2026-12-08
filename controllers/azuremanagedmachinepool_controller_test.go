@@ -217,6 +217,8 @@ func TestAzureManagedMachinePoolReconcile(t *testing.T) {
 					Spec: infrav1.AzureClusterIdentitySpec{
 						Type:     infrav1.ServicePrincipal,
 						TenantID: "fake-tenantid",
+
+						AllowedNamespaces: &infrav1.AllowedNamespaces{},
 					},
 				}
 				fakeSecret  = &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
