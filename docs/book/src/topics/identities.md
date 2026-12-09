@@ -194,7 +194,32 @@ Only allow directories that contain certificates meant for `AzureClusterIdentity
 
 </aside>
 
-If you used `certPath` before this restriction existed, either move the certificate into a Secret, reference it with `clientSecret` and remove `certPath` (recommended; `certPath` takes precedence over `clientSecret` while it is set), or mount it into an allowed directory as shown above and update `certPath`.
+#### Upgrading identities that use `certPath`
+
+CAPZ versions with `--identity-cert-path-allowed-dirs` refuse `certPath` as soon as the controller starts, unless the flag allows it, and the controller will delete the CAPZ-owned ASO Secret of each cluster that uses such an identity. To avoid this, before upgrading, make one of the following changes:
+
+**Move the certificate into a Secret (recommended).** Do this before upgrading:
+
+1. Create a Secret holding the certificate and its unencrypted private key, in PEM format, under both the `certificate` and `clientSecret` keys:
+
+   ```bash
+   kubectl create secret generic "${AZURE_CLUSTER_IDENTITY_SECRET_NAME}" \
+     --from-file=certificate=fileWithCertAndPrivateKey.pem \
+     --from-file=clientSecret=fileWithCertAndPrivateKey.pem
+   ```
+
+   Older CAPZ versions authenticate with the `clientSecret` key but copy the `certificate` key into the ASO Secret, so both are needed until the upgrade is done. Don't switch to a password-protected PKCS#12 file yet: older versions ignore the `password` key when CAPZ itself authenticates.
+2. Reference the Secret and remove `certPath` in the same update. `certPath` takes precedence over `clientSecret` while it is set.
+
+   ```bash
+   kubectl patch azureclusteridentity <identity-name> -n <identity-namespace> --type=merge \
+     -p '{"spec":{"certPath":null,"clientSecret":{"name":"<secret-name>","namespace":"<secret-namespace>"}}}'
+   ```
+
+3. Check that the clusters using the identity still reconcile, then upgrade CAPZ.
+4. Optionally, remove the `clientSecret` key from the Secret after the upgrade. You must remove it before switching to a password-protected PKCS#12 file, because CAPZ uses a non-empty `clientSecret` key in preference to `certificate` and `password`.
+
+**Keep using `certPath`.** Mount the certificate into a directory that holds only `AzureClusterIdentity` certificates, as shown above, and make `certPath` point into it. Add `--identity-cert-path-allowed-dirs` in the same rollout that updates the controller manager image: older versions don't recognize the flag and exit at startup. Tools that replace the Deployment from the release manifests on upgrade, such as `clusterctl upgrade`, drop a manual patch; until it is applied again, the controllers refuse `certPath` and delete the ASO Secret, which is created again once the patch is back. To avoid that gap, move the certificate into a Secret instead.
 
 ## User-Assigned Managed Identity
 
