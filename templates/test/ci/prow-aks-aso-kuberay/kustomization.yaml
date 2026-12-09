@@ -31,7 +31,10 @@ patches:
       path: /spec/resources/0/spec/sku
       value:
         name: Base
-        tier: Standard
+        tier: ${AKS_TIER:=Standard}
+    - op: add
+      path: /spec/resources/0/spec/supportPlan
+      value: ${AKS_SUPPORT_PLAN:=KubernetesOfficial}
   target:
     kind: AzureASOManagedControlPlane
 - patch: |-
