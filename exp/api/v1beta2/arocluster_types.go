@@ -28,7 +28,7 @@ import (
 type AROClusterSpec struct {
 	// ControlPlaneEndpoint represents the endpoint used to communicate with the control plane.
 	// +optional
-	ControlPlaneEndpoint clusterv1.APIEndpoint `json:"controlPlaneEndpoint"`
+	ControlPlaneEndpoint clusterv1.APIEndpoint `json:"controlPlaneEndpoint,omitempty,omitzero"`
 
 	// Resources are embedded ASO resources to be managed by this AROCluster.
 	// These typically include ResourceGroup, VirtualNetwork, NetworkSecurityGroup,
@@ -39,7 +39,7 @@ type AROClusterSpec struct {
 
 // AROClusterStatus defines the observed state of AROCluster.
 type AROClusterStatus struct {
-	// Ready is when the AROControlPlane has a API server URL.
+	// Ready is true when the AROCluster infrastructure is ready and the control plane has an API server URL.
 	// +optional
 	Ready bool `json:"ready,omitempty"`
 
@@ -63,24 +63,21 @@ type AROClusterStatus struct {
 
 // AROClusterInitializationStatus provides observations of the AROCluster initialization process.
 type AROClusterInitializationStatus struct {
-	// provision is true when the AROCluster provider reports that the infra cluster is provisioned;
-	// A infra cluster is considered provisioned when it has valid endpoint.
+	// provisioned is true when the AROCluster provider reports that the infra cluster is provisioned;
+	// an infra cluster is considered provisioned when it has a valid endpoint.
 	// NOTE: this field is part of the Cluster API contract, and it is used to orchestrate initial Machine provisioning.
 	// +optional
-	Provisioned bool `json:"provisioned,omitempty"`
+	Provisioned *bool `json:"provisioned,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:path=aroclusters,scope=Namespaced,categories=cluster-api,shortName=aroc
 // +kubebuilder:storageversion
 // +kubebuilder:subresource:status
-// +kubebuilder:printcolumn:name="Cluster",type="string",JSONPath=".metadata.labels.cluster\\.x-k8s\\.io/cluster-name",description="Cluster to which this AroManagedControl belongs"
-// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.ready",description="Control plane infrastructure is ready for worker nodes"
-// +kubebuilder:printcolumn:name="Provisioned",type="boolean",JSONPath=".status.initialization.provisioned",description="Control plane infrastructure is provisioned"
+// +kubebuilder:printcolumn:name="Cluster",type="string",JSONPath=".metadata.labels.cluster\\.x-k8s\\.io/cluster-name",description="Cluster to which this AROCluster belongs"
+// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.ready",description="Cluster infrastructure is ready"
+// +kubebuilder:printcolumn:name="Provisioned",type="boolean",JSONPath=".status.initialization.provisioned",description="Cluster infrastructure is provisioned"
 // +kubebuilder:printcolumn:name="Endpoint",type="string",JSONPath=".spec.controlPlaneEndpoint.host",description="API Endpoint",priority=1
-// +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=aroclusters,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=aroclusters/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=aroclusters/finalizers,verbs=update
 
 // AROCluster is the Schema for the AROClusters API.
 type AROCluster struct {
@@ -115,8 +112,12 @@ const (
 	// AROClusterKind is the kind for AROCluster.
 	AROClusterKind = "AROCluster"
 
-	// AROClusterFinalizer is the finalizer added to AROControlPlanes.
-	AROClusterFinalizer = "arocluster/finalizer"
+	// AROClusterFinalizer is the finalizer added to AROClusters.
+	AROClusterFinalizer = "arocluster.infrastructure.cluster.x-k8s.io"
+
+	// LegacyAROClusterFinalizer is the finalizer used by earlier ARO implementations.
+	// Controllers remove it from existing objects so they can still be deleted after an upgrade.
+	LegacyAROClusterFinalizer = "arocluster/finalizer"
 
 	// ResourcesReadyCondition means all ASO resources managed by the ARO cluster exist and are ready to be used.
 	ResourcesReadyCondition string = "ResourcesReady"

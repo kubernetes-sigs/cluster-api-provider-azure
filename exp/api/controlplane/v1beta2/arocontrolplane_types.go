@@ -25,7 +25,7 @@ import (
 )
 
 // AROControlPlaneSpec defines the desired state of AROControlPlane.
-type AROControlPlaneSpec struct { //nolint: maligned
+type AROControlPlaneSpec struct {
 	// Resources are embedded ASO resources to be managed by this AROControlPlane.
 	// This allows you to define the full infrastructure including HcpOpenShiftCluster and
 	// HcpOpenShiftClustersExternalAuth resources directly using ASO types.
@@ -33,8 +33,11 @@ type AROControlPlaneSpec struct { //nolint: maligned
 	// All cluster configuration (version, domain prefix, channel group, etc.) should be
 	// defined in the HcpOpenShiftCluster resource within this field.
 	//
-	// +optional
-	Resources []runtime.RawExtension `json:"resources,omitempty"`
+	// At least one resource is required.
+	//
+	// +required
+	// +kubebuilder:validation:MinItems=1
+	Resources []runtime.RawExtension `json:"resources"`
 
 	// IdentityRef is a reference to an identity to be used when reconciling the aro control plane.
 	// This field is optional. When set, CAPZ will initialize Azure SDK credentials and perform
@@ -53,7 +56,9 @@ type AROControlPlaneSpec struct { //nolint: maligned
 	IdentityRef *corev1.ObjectReference `json:"identityRef,omitempty"`
 
 	// SubscriptionID is the GUID of the Azure subscription that owns this cluster.
-	// Required for Azure API authentication and ARM resource ID construction.
+	// It is needed when identityRef is set, so CAPZ can call Azure APIs and construct ARM resource IDs.
+	// With ASO credential-based authentication (identityRef unset), CAPZ makes no Azure API calls and
+	// this field can be omitted.
 	//
 	// +optional
 	SubscriptionID string `json:"subscriptionID,omitempty"`
@@ -86,19 +91,8 @@ type AROControlPlaneStatus struct {
 	// +optional
 	Initialization *AROControlPlaneInitializationStatus `json:"initialization,omitempty"`
 	// Ready denotes that the AROControlPlane API Server is ready to receive requests.
-	// +kubebuilder:default=false
-	Ready bool `json:"ready"`
-	// FailureMessage will be set in the event that there is a terminal problem
-	// reconciling the state and will be set to a descriptive error message.
-	//
-	// This field should not be set for transitive errors that a controller
-	// faces that are expected to be fixed automatically over
-	// time (like service outages), but instead indicate that something is
-	// fundamentally wrong with the spec or the configuration of
-	// the controller, and that manual intervention is required.
-	//
 	// +optional
-	FailureMessage *string `json:"failureMessage,omitempty"`
+	Ready bool `json:"ready"`
 	// Conditions specifies the conditions for the managed control plane
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
@@ -120,11 +114,6 @@ type AROControlPlaneStatus struct {
 	// This is populated when using the Resources field in the spec.
 	//+optional
 	Resources []infrav1.ResourceStatus `json:"resources,omitempty"`
-
-	// LongRunningOperationStates saves the state for ARO long-running operations so they can be continued on the
-	// next reconciliation loop.
-	// +optional
-	LongRunningOperationStates infrav1.Futures `json:"longRunningOperationStates,omitempty"`
 }
 
 // AROControlPlaneInitializationStatus provides observations of the AROControlPlane initialization process.
@@ -134,20 +123,16 @@ type AROControlPlaneInitializationStatus struct {
 	// the control plane is fully provisioned or not.
 	// NOTE: this field is part of the Cluster API contract, and it is used to orchestrate initial Machine provisioning.
 	// +optional
-	ControlPlaneInitialized bool `json:"controlPlaneInitialized,omitempty"`
+	ControlPlaneInitialized *bool `json:"controlPlaneInitialized,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:resource:path=arocontrolplanes,shortName=arocp,scope=Namespaced,categories=cluster-api
 // +kubebuilder:storageversion
 // +kubebuilder:subresource:status
-// +kubebuilder:printcolumn:name="Cluster",type="string",JSONPath=".metadata.labels.cluster\\.x-k8s\\.io/cluster-name",description="Cluster to which this AROControl belongs"
-// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.ready",description="Control plane infrastructure is ready for worker nodes"
+// +kubebuilder:printcolumn:name="Cluster",type="string",JSONPath=".metadata.labels.cluster\\.x-k8s\\.io/cluster-name",description="Cluster to which this AROControlPlane belongs"
+// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.ready",description="Control plane API server is ready to receive requests"
 // +kubebuilder:printcolumn:name="Console URL",type="string",JSONPath=".status.consoleURL",description="OpenShift Console URL"
-// +k8s:defaulter-gen=true
-// +kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=arocontrolplanes,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=arocontrolplanes/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=arocontrolplanes/finalizers,verbs=update
 
 // AROControlPlane is the Schema for the AROControlPlanes API.
 type AROControlPlane struct {
@@ -158,22 +143,16 @@ type AROControlPlane struct {
 	Status AROControlPlaneStatus `json:"status,omitempty"`
 }
 
-// GetFutures returns the list of long running operation states for an AzureCluster API object.
-func (c *AROControlPlane) GetFutures() infrav1.Futures {
-	return c.Status.LongRunningOperationStates
-}
-
-// SetFutures will set the given long running operation states on an AzureCluster object.
-func (c *AROControlPlane) SetFutures(futures infrav1.Futures) {
-	c.Status.LongRunningOperationStates = futures
-}
-
 const (
 	// AROControlPlaneKind is the kind for AROControlPlane.
 	AROControlPlaneKind = "AROControlPlane"
 
 	// AROControlPlaneFinalizer is the finalizer added to AROControlPlanes.
-	AROControlPlaneFinalizer = "arocontrolplanes/finalizer"
+	AROControlPlaneFinalizer = "arocontrolplane.controlplane.cluster.x-k8s.io"
+
+	// LegacyAROControlPlaneFinalizer is the finalizer used by earlier ARO implementations.
+	// Controllers remove it from existing objects so they can still be deleted after an upgrade.
+	LegacyAROControlPlaneFinalizer = "arocontrolplanes/finalizer"
 
 	// AROControlPlaneReadyCondition condition reports on the successful reconciliation of AROControlPlane.
 	AROControlPlaneReadyCondition string = "AROControlPlaneReady"

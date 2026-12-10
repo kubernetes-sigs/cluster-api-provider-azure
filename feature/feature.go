@@ -61,7 +61,7 @@ const (
 
 	// ARO is the feature gate for enabling the ARO support.
 	// owner: @marek-veber
-	// alpha: v1.19
+	// alpha: v1.29
 	ARO featuregate.Feature = "ARO"
 
 	// SkipMachinePoolModelReconciliation is a CAPZ feature gate to skip automatic reconciliation

@@ -53,9 +53,6 @@ patches:
 - path: patches/cainjection_in_azuremachinetemplates.yaml
 - path: patches/cainjection_in_azuremachinepools.yaml
 - path: patches/cainjection_in_azuremachinepoolmachines.yaml
-- path: patches/cainjection_in_aroclusters.yaml
-- path: patches/cainjection_in_arocontrolplanes.yaml
-- path: patches/cainjection_in_aromachinepools.yaml
 # - path: patches/cainjection_in_azuremanagedmachinepools.yaml
 # - path: patches/cainjection_in_azuremanagedclusters.yaml
 # - path: patches/cainjection_in_azuremanagedcontrolplanes.yaml

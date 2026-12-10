@@ -23,7 +23,7 @@ spec:
       jsonPath: .status.ready
       name: Ready
       type: string
-    - description: Control plane infrastructure is provisioned
+    - description: Machine pool infrastructure is provisioned
       jsonPath: .status.initialization.provisioned
       name: Provisioned
       type: boolean
@@ -68,10 +68,12 @@ spec:
                   Resources are embedded ASO resources to be managed by this AROMachinePool.
                   This allows you to define the HcpOpenShiftNodePool resource directly using ASO types.
 
-                  Required. Must include HcpOpenShiftClustersNodePool resource.
+                  It must include at least one HcpOpenShiftClustersNodePool resource from the
+                  redhatopenshift.azure.com group; other companion resources are allowed.
                 items:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
+                minItems: 1
                 type: array
             required:
             - resources
@@ -142,17 +144,6 @@ spec:
                   - type
                   type: object
                 type: array
-              failureMessage:
-                description: |-
-                  FailureMessage will be set in the event that there is a terminal problem
-                  reconciling the state and will be set to a descriptive error message.
-
-                  This field should not be set for transitive errors that a controller
-                  faces that are expected to be fixed automatically over
-                  time (like service outages), but instead indicate that something is
-                  fundamentally wrong with the spec or the configuration of
-                  the controller, and that manual intervention is required.
-                type: string
               id:
                 description: ID is the ID given by ARO.
                 type: string
@@ -163,54 +154,16 @@ spec:
                 properties:
                   provisioned:
                     description: |-
-                      provision is true when the AROMachinePoolInitializationStatus provider reports that the infra machine pool is provisioned;
+                      provisioned is true when the AROMachinePool provider reports that the infra machine pool is provisioned;
                       NOTE: this field is part of the Cluster API contract, and it is used to orchestrate initial Machine provisioning.
                     type: boolean
                 type: object
-              longRunningOperationStates:
-                description: |-
-                  LongRunningOperationStates saves the state for ARO long-running operations so they can be continued on the
-                  next reconciliation loop.
-                items:
-                  description: Future contains the data needed for an Azure long-running
-                    operation to continue across reconcile loops.
-                  properties:
-                    data:
-                      description: Data is the base64 url encoded json Azure AutoRest
-                        Future.
-                      type: string
-                    name:
-                      description: |-
-                        Name is the name of the Azure resource.
-                        Together with the service name, this forms the unique identifier for the future.
-                      type: string
-                    resourceGroup:
-                      description: ResourceGroup is the Azure resource group for the
-                        resource.
-                      type: string
-                    serviceName:
-                      description: |-
-                        ServiceName is the name of the Azure service.
-                        Together with the name of the resource, this forms the unique identifier for the future.
-                      type: string
-                    type:
-                      description: Type describes the type of future, such as update,
-                        create, delete, etc.
-                      type: string
-                  required:
-                  - data
-                  - name
-                  - serviceName
-                  - type
-                  type: object
-                type: array
               provisioningState:
                 description: |-
                   ProvisioningState represents the asynchronous provisioning state of an ARM resource.
                   Allowed values are: Succeeded, Failed, Canceled, Accepted, Deleting, Provisioning, and Updating.
                 type: string
               ready:
-                default: false
                 description: |-
                   Ready denotes that the AROMachinePool nodepool has joined
                   the cluster
@@ -254,8 +207,6 @@ spec:
                 description: ARO-HCP OpenShift version X.Y (without Z-stream), for
                   example "4.20".
                 type: string
-            required:
-            - ready
             type: object
         type: object
     served: true

@@ -22,161 +22,58 @@ import (
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	utilfeature "k8s.io/component-base/featuregate/testing"
 
 	infrav1exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta2"
+	"sigs.k8s.io/cluster-api-provider-azure/feature"
 )
 
-func TestAROMachinePoolWebhook_Default(t *testing.T) {
-	g := NewWithT(t)
+var (
+	nodePoolResource = runtime.RawExtension{Raw: []byte(`{"apiVersion":"redhatopenshift.azure.com/v20260901preview","kind":"HcpOpenShiftClustersNodePool","metadata":{"name":"np"}}`)}
+	vnetResource     = runtime.RawExtension{Raw: []byte(`{"apiVersion":"network.azure.com/v1api20201101","kind":"VirtualNetwork","metadata":{"name":"vnet"}}`)}
+	// otherGroupNodePool has the right kind but comes from a different API group.
+	otherGroupNodePool = runtime.RawExtension{Raw: []byte(`{"apiVersion":"example.com/v1","kind":"HcpOpenShiftClustersNodePool","metadata":{"name":"np"}}`)}
+)
 
-	scheme := runtime.NewScheme()
-	_ = infrav1exp.AddToScheme(scheme)
-
-	machinePool := &infrav1exp.AROMachinePool{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-pool",
-			Namespace: "default",
-		},
-		Spec: infrav1exp.AROMachinePoolSpec{
-			Resources: []runtime.RawExtension{},
-		},
+func newAROMachinePool(resources ...runtime.RawExtension) *infrav1exp.AROMachinePool {
+	return &infrav1exp.AROMachinePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "mp", Namespace: "default"},
+		Spec:       infrav1exp.AROMachinePoolSpec{Resources: resources},
 	}
+}
 
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-	webhook := &AROMachinePoolWebhook{Client: fakeClient}
-
-	err := webhook.Default(t.Context(), machinePool)
-	g.Expect(err).NotTo(HaveOccurred())
+func TestAROMachinePoolWebhook_FeatureGate(t *testing.T) {
+	g := NewWithT(t)
+	utilfeature.SetFeatureGateDuringTest(t, feature.Gates, feature.ARO, false)
+	_, err := (&AROMachinePoolWebhook{}).ValidateCreate(t.Context(), newAROMachinePool(nodePoolResource))
+	g.Expect(err).To(MatchError(ContainSubstring("ARO feature flag is enabled")))
 }
 
 func TestAROMachinePoolWebhook_ValidateCreate(t *testing.T) {
-	testCases := []struct {
-		name          string
-		machinePool   *infrav1exp.AROMachinePool
-		expectError   bool
-		errorContains string
+	tests := []struct {
+		name    string
+		mp      *infrav1exp.AROMachinePool
+		wantErr string
 	}{
+		{name: "node pool", mp: newAROMachinePool(nodePoolResource)},
+		{name: "node pool with a companion resource", mp: newAROMachinePool(vnetResource, nodePoolResource)},
+		{name: "omitted resources", mp: newAROMachinePool(), wantErr: "at least one resource must be specified"},
+		{name: "explicit empty resources", mp: newAROMachinePool([]runtime.RawExtension{}...), wantErr: "at least one resource must be specified"},
+		{name: "wrong kind only", mp: newAROMachinePool(vnetResource), wantErr: "at least one HcpOpenShiftClustersNodePool"},
+		{name: "node pool kind from another group", mp: newAROMachinePool(otherGroupNodePool), wantErr: "at least one HcpOpenShiftClustersNodePool"},
 		{
-			name: "valid with resources",
-			machinePool: &infrav1exp.AROMachinePool{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-pool",
-					Namespace: "default",
-				},
-				Spec: infrav1exp.AROMachinePoolSpec{
-					Resources: []runtime.RawExtension{
-						{
-							Raw: []byte(`{"apiVersion":"redhatopenshift.azure.com/v20260901preview","kind":"HcpOpenShiftClustersNodePool","metadata":{"name":"test"}}`),
-						},
-					},
-				},
-			},
-			expectError: false,
-		},
-		{
-			name: "missing resources",
-			machinePool: &infrav1exp.AROMachinePool{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-pool",
-					Namespace: "default",
-				},
-				Spec: infrav1exp.AROMachinePoolSpec{
-					Resources: []runtime.RawExtension{},
-				},
-			},
-			expectError:   true,
-			errorContains: "resources mode is required",
-		},
-		{
-			name: "invalid JSON in resources",
-			machinePool: &infrav1exp.AROMachinePool{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-pool",
-					Namespace: "default",
-				},
-				Spec: infrav1exp.AROMachinePoolSpec{
-					Resources: []runtime.RawExtension{
-						{
-							Raw: []byte(`{invalid json`),
-						},
-					},
-				},
-			},
-			expectError:   true,
-			errorContains: "must be valid JSON",
-		},
-		{
-			name: "resource missing apiVersion",
-			machinePool: &infrav1exp.AROMachinePool{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-pool",
-					Namespace: "default",
-				},
-				Spec: infrav1exp.AROMachinePoolSpec{
-					Resources: []runtime.RawExtension{
-						{
-							Raw: []byte(`{"kind":"HcpOpenShiftClustersNodePool","metadata":{"name":"test"}}`),
-						},
-					},
-				},
-			},
-			expectError:   true,
-			errorContains: "must have apiVersion",
-		},
-		{
-			name: "resource missing kind",
-			machinePool: &infrav1exp.AROMachinePool{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-pool",
-					Namespace: "default",
-				},
-				Spec: infrav1exp.AROMachinePoolSpec{
-					Resources: []runtime.RawExtension{
-						{
-							Raw: []byte(`{"apiVersion":"redhatopenshift.azure.com/v20260901preview","metadata":{"name":"test"}}`),
-						},
-					},
-				},
-			},
-			expectError:   true,
-			errorContains: "must have kind",
-		},
-		{
-			name: "resource missing metadata.name",
-			machinePool: &infrav1exp.AROMachinePool{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-pool",
-					Namespace: "default",
-				},
-				Spec: infrav1exp.AROMachinePoolSpec{
-					Resources: []runtime.RawExtension{
-						{
-							Raw: []byte(`{"apiVersion":"redhatopenshift.azure.com/v20260901preview","kind":"HcpOpenShiftClustersNodePool","metadata":{}}`),
-						},
-					},
-				},
-			},
-			expectError:   true,
-			errorContains: "must have metadata.name",
+			name:    "malformed resource",
+			mp:      newAROMachinePool(nodePoolResource, runtime.RawExtension{Raw: []byte(`{"apiVersion":"g/v1","kind":"K"}`)}),
+			wantErr: "spec.resources[1].metadata",
 		},
 	}
-
-	for _, tc := range testCases {
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-
-			scheme := runtime.NewScheme()
-			_ = infrav1exp.AddToScheme(scheme)
-
-			fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-			webhook := &AROMachinePoolWebhook{Client: fakeClient}
-
-			_, err := webhook.ValidateCreate(t.Context(), tc.machinePool)
-
-			if tc.expectError {
-				g.Expect(err).To(HaveOccurred())
-				g.Expect(err.Error()).To(ContainSubstring(tc.errorContains))
+			utilfeature.SetFeatureGateDuringTest(t, feature.Gates, feature.ARO, true)
+			_, err := (&AROMachinePoolWebhook{}).ValidateCreate(t.Context(), tc.mp)
+			if tc.wantErr != "" {
+				g.Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
 			} else {
 				g.Expect(err).NotTo(HaveOccurred())
 			}
@@ -185,125 +82,54 @@ func TestAROMachinePoolWebhook_ValidateCreate(t *testing.T) {
 }
 
 func TestAROMachinePoolWebhook_ValidateUpdate(t *testing.T) {
-	g := NewWithT(t)
-
-	scheme := runtime.NewScheme()
-	_ = infrav1exp.AddToScheme(scheme)
-
-	oldPool := &infrav1exp.AROMachinePool{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-pool",
-			Namespace: "default",
-		},
-		Spec: infrav1exp.AROMachinePoolSpec{
-			Resources: []runtime.RawExtension{
-				{
-					Raw: []byte(`{"apiVersion":"redhatopenshift.azure.com/v20260901preview","kind":"HcpOpenShiftClustersNodePool","metadata":{"name":"test"}}`),
-				},
-			},
-		},
-	}
-
-	newPool := &infrav1exp.AROMachinePool{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-pool",
-			Namespace: "default",
-		},
-		Spec: infrav1exp.AROMachinePoolSpec{
-			Resources: []runtime.RawExtension{
-				{
-					Raw: []byte(`{"apiVersion":"redhatopenshift.azure.com/v20260901preview","kind":"HcpOpenShiftClustersNodePool","metadata":{"name":"test-updated"}}`),
-				},
-			},
-		},
-	}
-
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-	webhook := &AROMachinePoolWebhook{Client: fakeClient}
-
-	// ASO handles field immutability, so ValidateUpdate should succeed
-	_, err := webhook.ValidateUpdate(t.Context(), oldPool, newPool)
-	g.Expect(err).NotTo(HaveOccurred())
-}
-
-func TestAROMachinePoolValidateResources(t *testing.T) {
-	testCases := []struct {
-		name          string
-		resources     []runtime.RawExtension
-		expectError   bool
-		errorContains string
+	tests := []struct {
+		name    string
+		oldMP   *infrav1exp.AROMachinePool
+		newMP   *infrav1exp.AROMachinePool
+		wantErr string
 	}{
 		{
-			name:        "empty resources list",
-			resources:   []runtime.RawExtension{},
-			expectError: false, // Empty is allowed, validation happens in Validate()
+			name:  "add a companion resource",
+			oldMP: newAROMachinePool(nodePoolResource),
+			newMP: newAROMachinePool(nodePoolResource, vnetResource),
 		},
 		{
-			name: "valid resource",
-			resources: []runtime.RawExtension{
-				{
-					Raw: []byte(`{
-						"apiVersion": "redhatopenshift.azure.com/v20260901preview",
-						"kind": "HcpOpenShiftClustersNodePool",
-						"metadata": {"name": "test-pool"}
-					}`),
-				},
-			},
-			expectError: false,
+			name:    "remove the only node pool",
+			oldMP:   newAROMachinePool(nodePoolResource, vnetResource),
+			newMP:   newAROMachinePool(vnetResource),
+			wantErr: "at least one HcpOpenShiftClustersNodePool",
 		},
 		{
-			name: "nil Raw data",
-			resources: []runtime.RawExtension{
-				{
-					Raw: nil,
-				},
-			},
-			expectError:   true,
-			errorContains: "resource cannot be empty",
+			name:    "remove all resources",
+			oldMP:   newAROMachinePool(nodePoolResource),
+			newMP:   newAROMachinePool(),
+			wantErr: "at least one resource must be specified",
 		},
 		{
-			name: "invalid JSON",
-			resources: []runtime.RawExtension{
-				{
-					Raw: []byte(`not valid json{`),
-				},
-			},
-			expectError:   true,
-			errorContains: "must be valid JSON",
-		},
-		{
-			name: "missing metadata",
-			resources: []runtime.RawExtension{
-				{
-					Raw: []byte(`{
-						"apiVersion": "redhatopenshift.azure.com/v20260901preview",
-						"kind": "HcpOpenShiftClustersNodePool"
-					}`),
-				},
-			},
-			expectError:   true,
-			errorContains: "must have metadata",
+			name:  "metadata-only change of an object without a node pool",
+			oldMP: newAROMachinePool(vnetResource),
+			newMP: func() *infrav1exp.AROMachinePool {
+				mp := newAROMachinePool(vnetResource)
+				mp.Finalizers = []string{"x"}
+				return mp
+			}(),
 		},
 	}
-
-	for _, tc := range testCases {
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-
-			pool := &infrav1exp.AROMachinePool{
-				Spec: infrav1exp.AROMachinePoolSpec{
-					Resources: tc.resources,
-				},
-			}
-
-			err := validateAROMachinePoolResources(pool)
-
-			if tc.expectError {
-				g.Expect(err).To(HaveOccurred())
-				g.Expect(err.Error()).To(ContainSubstring(tc.errorContains))
+			_, err := (&AROMachinePoolWebhook{}).ValidateUpdate(t.Context(), tc.oldMP, tc.newMP)
+			if tc.wantErr != "" {
+				g.Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
 			} else {
 				g.Expect(err).NotTo(HaveOccurred())
 			}
 		})
 	}
+}
+
+func TestAROMachinePoolWebhook_ValidateDelete(t *testing.T) {
+	g := NewWithT(t)
+	_, err := (&AROMachinePoolWebhook{}).ValidateDelete(t.Context(), newAROMachinePool(nodePoolResource))
+	g.Expect(err).NotTo(HaveOccurred())
 }

@@ -24,19 +24,14 @@ import (
 	"time"
 
 	// +kubebuilder:scaffold:imports
-	asoauthorizationv1api20220401 "github.com/Azure/azure-service-operator/v2/api/authorization/v1api20220401"
 	asocontainerservicev1api20240901 "github.com/Azure/azure-service-operator/v2/api/containerservice/v1api20240901"
 	asocontainerservicev1api20250301 "github.com/Azure/azure-service-operator/v2/api/containerservice/v1api20250301"
 	asocontainerservicev1api20250801 "github.com/Azure/azure-service-operator/v2/api/containerservice/v1api20250801"
 	asocontainerservicev1api20251002preview "github.com/Azure/azure-service-operator/v2/api/containerservice/v20251002preview"
 	asocontainerservicev20260501 "github.com/Azure/azure-service-operator/v2/api/containerservice/v20260501"
-	asokeyvaultv1 "github.com/Azure/azure-service-operator/v2/api/keyvault/v1api20230701"
 	asokubernetesconfigurationv1 "github.com/Azure/azure-service-operator/v2/api/kubernetesconfiguration/v1api20230501"
-	asomanagedidentityv1api20230131 "github.com/Azure/azure-service-operator/v2/api/managedidentity/v1api20230131"
 	asonetworkv1api20201101 "github.com/Azure/azure-service-operator/v2/api/network/v1api20201101"
 	asonetworkv1api20220701 "github.com/Azure/azure-service-operator/v2/api/network/v1api20220701"
-	asoredhatopenshiftv2026 "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview"
-	asoredhatopenshiftv1hub "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview/storage"
 	asoresourcesv1 "github.com/Azure/azure-service-operator/v2/api/resources/v1api20200601"
 	"github.com/spf13/pflag"
 	corev1 "k8s.io/api/core/v1"
@@ -91,11 +86,6 @@ func init() {
 	_ = clusterv1.AddToScheme(scheme)
 	_ = bootstrapv1.AddToScheme(scheme)
 	_ = asoresourcesv1.AddToScheme(scheme)
-	_ = asoauthorizationv1api20220401.AddToScheme(scheme)
-	_ = asokeyvaultv1.AddToScheme(scheme)
-	_ = asomanagedidentityv1api20230131.AddToScheme(scheme)
-	_ = asoredhatopenshiftv2026.AddToScheme(scheme)
-	_ = asoredhatopenshiftv1hub.AddToScheme(scheme)
 	_ = asocontainerservicev1api20250801.AddToScheme(scheme)
 	_ = asonetworkv1api20220701.AddToScheme(scheme)
 	_ = asonetworkv1api20201101.AddToScheme(scheme)
@@ -755,21 +745,21 @@ func registerWebhooks(mgr manager.Manager) {
 		}
 	}
 
-	if feature.Gates.Enabled(feature.ARO) {
-		if err := (&expwebhooks.AROClusterWebhook{}).SetupWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to create webhook", "webhook", "AROCluster")
-			os.Exit(1)
-		}
+	// The ARO webhooks are registered regardless of the ARO feature gate, because their webhook configurations
+	// are always installed. They reject creates while the gate is disabled and allow cleanup of existing objects.
+	if err := (&expwebhooks.AROClusterWebhook{}).SetupWebhookWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create webhook", "webhook", "AROCluster")
+		os.Exit(1)
+	}
 
-		if err := (&expwebhooks.AROMachinePoolWebhook{}).SetupWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to create webhook", "webhook", "AROMachinePool")
-			os.Exit(1)
-		}
+	if err := (&expwebhooks.AROMachinePoolWebhook{}).SetupWebhookWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create webhook", "webhook", "AROMachinePool")
+		os.Exit(1)
+	}
 
-		if err := (&expwebhooks.AROControlPlaneWebhook{}).SetupWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to create webhook", "webhook", "AROControlPlane")
-			os.Exit(1)
-		}
+	if err := (&expwebhooks.AROControlPlaneWebhook{}).SetupWebhookWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create webhook", "webhook", "AROControlPlane")
+		os.Exit(1)
 	}
 
 	if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {

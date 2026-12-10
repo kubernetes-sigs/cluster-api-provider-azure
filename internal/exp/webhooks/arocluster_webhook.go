@@ -18,38 +18,56 @@ package webhooks
 
 import (
 	"context"
+	"reflect"
 
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	infrav1exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta2"
+	"sigs.k8s.io/cluster-api-provider-azure/feature"
 )
 
-// SetupWebhookWithManager sets up and registers the AROCluster webhook with the manager.
+// SetupWebhookWithManager sets up and registers the webhook with the manager.
 func (w *AROClusterWebhook) SetupWebhookWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewWebhookManagedBy(mgr, &infrav1exp.AROCluster{}).
 		WithValidator(w).
 		Complete()
 }
 
-// AROClusterWebhook implements a validating webhook for AROCluster.
-type AROClusterWebhook struct{}
+// +kubebuilder:webhook:verbs=create;update,path=/validate-infrastructure-cluster-x-k8s-io-v1beta2-arocluster,mutating=false,failurePolicy=fail,groups=infrastructure.cluster.x-k8s.io,resources=aroclusters,versions=v1beta2,name=validation.aroclusters.infrastructure.cluster.x-k8s.io,sideEffects=None,admissionReviewVersions=v1
 
-// +kubebuilder:webhook:verbs=create;update,path=/validate-infrastructure-cluster-x-k8s-io-v1beta2-arocluster,mutating=false,failurePolicy=fail,groups=infrastructure.cluster.x-k8s.io,resources=aroclusters,versions=v1beta2,name=validation.aroclusters.infrastructure.cluster.x-k8s.io,sideEffects=None,admissionReviewVersions=v1;v1beta2
+// AROClusterWebhook implements a validating webhook for AROCluster.
+// It is registered regardless of the ARO feature gate so the installed webhook configuration always has a
+// handler: creates are rejected while the gate is disabled, and existing objects can still be updated and deleted.
+type AROClusterWebhook struct{}
 
 var _ admission.Validator[*infrav1exp.AROCluster] = &AROClusterWebhook{}
 
-// ValidateCreate implements webhook.CustomValidator so a webhook will be registered for the type.
-func (w *AROClusterWebhook) ValidateCreate(_ context.Context, _ *infrav1exp.AROCluster) (admission.Warnings, error) {
-	return nil, nil
+// ValidateCreate implements admission.Validator.
+func (w *AROClusterWebhook) ValidateCreate(_ context.Context, c *infrav1exp.AROCluster) (admission.Warnings, error) {
+	if !feature.Gates.Enabled(feature.ARO) {
+		return nil, aroFeatureDisabledError()
+	}
+	return nil, validateAROCluster(c)
 }
 
-// ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type.
-func (w *AROClusterWebhook) ValidateUpdate(_ context.Context, _, _ *infrav1exp.AROCluster) (admission.Warnings, error) {
-	return nil, nil
+// ValidateUpdate implements admission.Validator.
+func (w *AROClusterWebhook) ValidateUpdate(_ context.Context, oldObj, newObj *infrav1exp.AROCluster) (admission.Warnings, error) {
+	// Metadata and status changes, such as finalizer removal during cleanup, are always allowed.
+	if reflect.DeepEqual(oldObj.Spec, newObj.Spec) {
+		return nil, nil
+	}
+	return nil, validateAROCluster(newObj)
 }
 
-// ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type.
+// ValidateDelete implements admission.Validator.
 func (w *AROClusterWebhook) ValidateDelete(_ context.Context, _ *infrav1exp.AROCluster) (admission.Warnings, error) {
 	return nil, nil
+}
+
+// validateAROCluster validates the optional embedded resources of an AROCluster.
+func validateAROCluster(c *infrav1exp.AROCluster) error {
+	_, allErrs := validateEmbeddedResources(c.Spec.Resources, field.NewPath("spec", "resources"))
+	return allErrs.ToAggregate()
 }

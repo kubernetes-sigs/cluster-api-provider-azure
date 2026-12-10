@@ -19,15 +19,15 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - description: Cluster to which this AroManagedControl belongs
+    - description: Cluster to which this AROCluster belongs
       jsonPath: .metadata.labels.cluster\.x-k8s\.io/cluster-name
       name: Cluster
       type: string
-    - description: Control plane infrastructure is ready for worker nodes
+    - description: Cluster infrastructure is ready
       jsonPath: .status.ready
       name: Ready
       type: string
-    - description: Control plane infrastructure is provisioned
+    - description: Cluster infrastructure is provisioned
       jsonPath: .status.initialization.provisioned
       name: Provisioned
       type: boolean
@@ -182,13 +182,14 @@ spec:
                 properties:
                   provisioned:
                     description: |-
-                      provision is true when the AROCluster provider reports that the infra cluster is provisioned;
-                      A infra cluster is considered provisioned when it has valid endpoint.
+                      provisioned is true when the AROCluster provider reports that the infra cluster is provisioned;
+                      an infra cluster is considered provisioned when it has a valid endpoint.
                       NOTE: this field is part of the Cluster API contract, and it is used to orchestrate initial Machine provisioning.
                     type: boolean
                 type: object
               ready:
-                description: Ready is when the AROControlPlane has a API server URL.
+                description: Ready is true when the AROCluster infrastructure is ready
+                  and the control plane has an API server URL.
                 type: boolean
               resources:
                 description: |-

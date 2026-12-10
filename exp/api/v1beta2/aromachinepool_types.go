@@ -28,7 +28,11 @@ type AROMachinePoolSpec struct {
 	// Resources are embedded ASO resources to be managed by this AROMachinePool.
 	// This allows you to define the HcpOpenShiftNodePool resource directly using ASO types.
 	//
-	// Required. Must include HcpOpenShiftClustersNodePool resource.
+	// It must include at least one HcpOpenShiftClustersNodePool resource from the
+	// redhatopenshift.azure.com group; other companion resources are allowed.
+	//
+	// +required
+	// +kubebuilder:validation:MinItems=1
 	Resources []runtime.RawExtension `json:"resources"`
 
 	// ProviderIDList are the identification IDs of machine instances provided by the provider.
@@ -41,7 +45,7 @@ type AROMachinePoolSpec struct {
 type AROMachinePoolStatus struct {
 	// Ready denotes that the AROMachinePool nodepool has joined
 	// the cluster
-	// +kubebuilder:default=false
+	// +optional
 	Ready bool `json:"ready"`
 	// Replicas is the most recently observed number of replicas.
 	// +optional
@@ -49,18 +53,6 @@ type AROMachinePoolStatus struct {
 	// Conditions defines current service state of the managed machine pool
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
-	// FailureMessage will be set in the event that there is a terminal problem
-	// reconciling the state and will be set to a descriptive error message.
-	//
-	// This field should not be set for transitive errors that a controller
-	// faces that are expected to be fixed automatically over
-	// time (like service outages), but instead indicate that something is
-	// fundamentally wrong with the spec or the configuration of
-	// the controller, and that manual intervention is required.
-	//
-	// +optional
-	FailureMessage *string `json:"failureMessage,omitempty"`
-
 	// ID is the ID given by ARO.
 	ID string `json:"id,omitempty"`
 
@@ -79,23 +71,18 @@ type AROMachinePoolStatus struct {
 	// +optional
 	Resources []infrav1.ResourceStatus `json:"resources,omitempty"`
 
-	// LongRunningOperationStates saves the state for ARO long-running operations so they can be continued on the
-	// next reconciliation loop.
-	// +optional
-	LongRunningOperationStates infrav1.Futures `json:"longRunningOperationStates,omitempty"`
-
 	// initialization provides observations of the AROMachinePool initialization process.
 	// NOTE: Fields in this struct are part of the Cluster API contract and are used to orchestrate initial Machine provisioning.
 	// +optional
 	Initialization *AROMachinePoolInitializationStatus `json:"initialization,omitempty"`
 }
 
-// AROMachinePoolInitializationStatus provides observations of the AROCluster initialization process.
+// AROMachinePoolInitializationStatus provides observations of the AROMachinePool initialization process.
 type AROMachinePoolInitializationStatus struct {
-	// provision is true when the AROMachinePoolInitializationStatus provider reports that the infra machine pool is provisioned;
+	// provisioned is true when the AROMachinePool provider reports that the infra machine pool is provisioned;
 	// NOTE: this field is part of the Cluster API contract, and it is used to orchestrate initial Machine provisioning.
 	// +optional
-	Provisioned bool `json:"provisioned,omitempty"`
+	Provisioned *bool `json:"provisioned,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -103,11 +90,8 @@ type AROMachinePoolInitializationStatus struct {
 // +kubebuilder:storageversion
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.ready",description="MachinePool ready status"
-// +kubebuilder:printcolumn:name="Provisioned",type="boolean",JSONPath=".status.initialization.provisioned",description="Control plane infrastructure is provisioned"
+// +kubebuilder:printcolumn:name="Provisioned",type="boolean",JSONPath=".status.initialization.provisioned",description="Machine pool infrastructure is provisioned"
 // +kubebuilder:printcolumn:name="Replicas",type="integer",JSONPath=".status.replicas",description="Number of replicas"
-// +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=aromachinepools,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=aromachinepools/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=aromachinepools/finalizers,verbs=update
 
 // AROMachinePool is the Schema for the aromachinepools API.
 type AROMachinePool struct {
@@ -116,16 +100,6 @@ type AROMachinePool struct {
 
 	Spec   AROMachinePoolSpec   `json:"spec,omitempty"`
 	Status AROMachinePoolStatus `json:"status,omitempty"`
-}
-
-// GetFutures returns the list of long running operation states for an AROMachinePool API object.
-func (c *AROMachinePool) GetFutures() infrav1.Futures {
-	return c.Status.LongRunningOperationStates
-}
-
-// SetFutures will set the given long running operation states on an AROMachinePool object.
-func (c *AROMachinePool) SetFutures(futures infrav1.Futures) {
-	c.Status.LongRunningOperationStates = futures
 }
 
 // GetResourceStatuses returns the status of resources.
@@ -142,8 +116,12 @@ const (
 	// AROMachinePoolKind is the kind for AROMachinePool.
 	AROMachinePoolKind = "AROMachinePool"
 
-	// AROMachinePoolFinalizer is the finalizer added to AROMachinePool.
-	AROMachinePoolFinalizer = "aromachinepool/finalizer"
+	// AROMachinePoolFinalizer is the finalizer added to AROMachinePools.
+	AROMachinePoolFinalizer = "aromachinepool.infrastructure.cluster.x-k8s.io"
+
+	// LegacyAROMachinePoolFinalizer is the finalizer used by earlier ARO implementations.
+	// Controllers remove it from existing objects so they can still be deleted after an upgrade.
+	LegacyAROMachinePoolFinalizer = "aromachinepool/finalizer"
 
 	// AROMachinePoolReadyCondition condition reports on the successful reconciliation of AROMachinePool.
 	AROMachinePoolReadyCondition string = "AROMachinePoolReady"
@@ -169,7 +147,7 @@ func (c *AROMachinePool) GetConditions() []metav1.Condition {
 	return c.Status.Conditions
 }
 
-// SetConditions sets the underlying service state of the AROMachinePool to the predescribed clusterv1.Conditions.
+// SetConditions sets the conditions for the AROMachinePool.
 func (c *AROMachinePool) SetConditions(conditions []metav1.Condition) {
 	c.Status.Conditions = conditions
 }
