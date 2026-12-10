@@ -119,10 +119,6 @@ const (
 	// AROMachinePoolFinalizer is the finalizer added to AROMachinePools.
 	AROMachinePoolFinalizer = "aromachinepool.infrastructure.cluster.x-k8s.io"
 
-	// LegacyAROMachinePoolFinalizer is the finalizer used by earlier ARO implementations.
-	// Controllers remove it from existing objects so they can still be deleted after an upgrade.
-	LegacyAROMachinePoolFinalizer = "aromachinepool/finalizer"
-
 	// AROMachinePoolReadyCondition condition reports on the successful reconciliation of AROMachinePool.
 	AROMachinePoolReadyCondition string = "AROMachinePoolReady"
 

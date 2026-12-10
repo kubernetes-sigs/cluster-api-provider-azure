@@ -115,10 +115,6 @@ const (
 	// AROClusterFinalizer is the finalizer added to AROClusters.
 	AROClusterFinalizer = "arocluster.infrastructure.cluster.x-k8s.io"
 
-	// LegacyAROClusterFinalizer is the finalizer used by earlier ARO implementations.
-	// Controllers remove it from existing objects so they can still be deleted after an upgrade.
-	LegacyAROClusterFinalizer = "arocluster/finalizer"
-
 	// ResourcesReadyCondition means all ASO resources managed by the ARO cluster exist and are ready to be used.
 	ResourcesReadyCondition string = "ResourcesReady"
 )

@@ -150,10 +150,6 @@ const (
 	// AROControlPlaneFinalizer is the finalizer added to AROControlPlanes.
 	AROControlPlaneFinalizer = "arocontrolplane.controlplane.cluster.x-k8s.io"
 
-	// LegacyAROControlPlaneFinalizer is the finalizer used by earlier ARO implementations.
-	// Controllers remove it from existing objects so they can still be deleted after an upgrade.
-	LegacyAROControlPlaneFinalizer = "arocontrolplanes/finalizer"
-
 	// AROControlPlaneReadyCondition condition reports on the successful reconciliation of AROControlPlane.
 	AROControlPlaneReadyCondition string = "AROControlPlaneReady"
 
