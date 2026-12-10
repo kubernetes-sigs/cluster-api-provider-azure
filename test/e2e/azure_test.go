@@ -44,6 +44,7 @@ import (
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-azure/azure"
+	"sigs.k8s.io/cluster-api-provider-azure/test/e2e/internal/flatcar"
 	"sigs.k8s.io/cluster-api-provider-azure/test/e2e/internal/rke2"
 )
 
@@ -352,13 +353,20 @@ var _ = Describe("Workload cluster creation", func() {
 
 	Context("Creating a Flatcar sysext cluster [OPTIONAL]", func() {
 		It("With Flatcar control-plane and worker nodes", func() {
+			requestedVersion := e2eConfig.MustGetVariable(capi_e2e.KubernetesVersion)
+			resolveCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			defer cancel()
+			kubernetesVersion, err := flatcar.Resolve(resolveCtx, requestedVersion)
+			Expect(err).NotTo(HaveOccurred())
+			Logf("Resolved Flatcar Kubernetes version %s to %s", requestedVersion, kubernetesVersion)
+
 			clusterName = getClusterName(clusterNamePrefix, "flatcar-sysext")
 			clusterctl.ApplyClusterTemplateAndWait(ctx, createApplyClusterTemplateInput(
 				specName,
 				withFlavor("flatcar-sysext"),
 				withNamespace(namespace.Name),
 				withClusterName(clusterName),
-				withKubernetesVersion(e2eConfig.MustGetVariable(capi_e2e.KubernetesVersion)),
+				withKubernetesVersion(kubernetesVersion),
 				withControlPlaneMachineCount(1),
 				withWorkerMachineCount(1),
 				withControlPlaneWaiters(clusterctl.ControlPlaneWaiters{
@@ -1586,6 +1594,86 @@ spec:
 						Namespace:             namespace,
 						ClusterName:           clusterName,
 						SkipCleanup:           skipCleanup,
+					}
+				})
+			})
+
+			By("PASSED!")
+		})
+
+		It("Creates a Kueue-admitted RayJob and verifies it enqueues successfully and runs to completion", func() {
+			clusterName = getClusterName(clusterNamePrefix, "kueue-rayjob")
+			kubernetesVersion, err := GetAKSKubernetesVersion(ctx, e2eConfig, AKSKubernetesVersion)
+			Expect(err).NotTo(HaveOccurred())
+
+			clusterctl.ApplyClusterTemplateAndWait(ctx, createApplyClusterTemplateInput(
+				specName,
+				withFlavor("aks-aso-kuberay"),
+				withNamespace(namespace.Name),
+				withClusterName(clusterName),
+				withKubernetesVersion(kubernetesVersion),
+				withWorkerMachineCount(1),
+				withMachinePoolInterval(specName, "wait-worker-nodes"),
+				withControlPlaneWaiters(clusterctl.ControlPlaneWaiters{
+					WaitForControlPlaneInitialized:   WaitForAKSControlPlaneInitialized,
+					WaitForControlPlaneMachinesReady: WaitForAKSControlPlaneReady,
+				}),
+			), result)
+
+			KueueRayJobSpec(ctx, func() KubeRayJobSpecInput {
+				return KubeRayJobSpecInput{
+					BootstrapClusterProxy: bootstrapClusterProxy,
+					Namespace:             namespace,
+					ClusterName:           clusterName,
+					SkipCleanup:           skipCleanup,
+				}
+			})
+
+			By("PASSED!")
+		})
+	})
+
+	// KubeRay compatibility tests run the upstream KubeRay e2e suites for one KubeRay version on one
+	// AKS Kubernetes version, both set by the KUBERAY_COMPAT_* e2e config variables.
+	Context("Creating an AKS cluster for KubeRay compatibility tests [KubeRay] [KubeRay-Compat]", func() {
+		It("Runs the upstream KubeRay e2e suites", func() {
+			// Keep the suffix short: AKS names the node resource group MC_<rg>_<cluster>_<location>,
+			// which must fit in 80 characters for every region CI can pick.
+			clusterName = getClusterName(clusterNamePrefix, "kr-compat")
+			kubernetesVersion, err := GetAKSKubernetesVersion(ctx, e2eConfig, KubeRayCompatAKSKubernetesVersion)
+			Expect(err).NotTo(HaveOccurred())
+
+			// The template reads the node size from AZURE_AKS_NODE_MACHINE_TYPE; restore it afterwards so
+			// later specs in this process keep their defaults.
+			if original, ok := os.LookupEnv("AZURE_AKS_NODE_MACHINE_TYPE"); ok {
+				DeferCleanup(os.Setenv, "AZURE_AKS_NODE_MACHINE_TYPE", original)
+			} else {
+				DeferCleanup(os.Unsetenv, "AZURE_AKS_NODE_MACHINE_TYPE")
+			}
+			Expect(os.Setenv("AZURE_AKS_NODE_MACHINE_TYPE", e2eConfig.MustGetVariable(KubeRayCompatNodeMachineType))).To(Succeed())
+
+			clusterctl.ApplyClusterTemplateAndWait(ctx, createApplyClusterTemplateInput(
+				specName,
+				withFlavor("aks-aso-kuberay"),
+				withNamespace(namespace.Name),
+				withClusterName(clusterName),
+				withKubernetesVersion(kubernetesVersion),
+				withWorkerMachineCount(2),
+				withMachinePoolInterval(specName, "wait-worker-nodes"),
+				withControlPlaneWaiters(clusterctl.ControlPlaneWaiters{
+					WaitForControlPlaneInitialized:   WaitForAKSControlPlaneInitialized,
+					WaitForControlPlaneMachinesReady: WaitForAKSControlPlaneReady,
+				}),
+			), result)
+
+			By("Running the KubeRay compatibility spec", func() {
+				KubeRayCompatSpec(ctx, func() KubeRayCompatSpecInput {
+					return KubeRayCompatSpecInput{
+						BootstrapClusterProxy: bootstrapClusterProxy,
+						Namespace:             namespace,
+						ClusterName:           clusterName,
+						E2EConfig:             e2eConfig,
+						ArtifactFolder:        artifactFolder,
 					}
 				})
 			})

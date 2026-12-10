@@ -1,0 +1,25 @@
+# Helm values for the kuberay-operator chart, matching the feature gates that upstream KubeRay
+# CI enables at v1.8.0 (ray-operator/config/overlays/test-overrides/deployment-override.yaml).
+featureGates:
+  - name: RayClusterStatusConditions
+    enabled: true
+  - name: RayJobDeletionPolicy
+    enabled: true
+  - name: RayMultiHostIndexing
+    enabled: true
+  - name: RayCronJob
+    enabled: true
+  - name: RayServiceIncrementalUpgrade
+    enabled: true
+  - name: SidecarSubmitterRestart
+    enabled: true
+  - name: GCSFaultToleranceEmbeddedStorage
+    enabled: true
+  - name: RayClusterMTLS
+    enabled: true
+  - name: GCSFaultToleranceActivePassiveHead
+    enabled: true
+  - name: RayNodeEventForwarder
+    enabled: true
+nodeEventForwarder:
+  enabled: true
