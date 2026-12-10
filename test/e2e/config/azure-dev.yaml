@@ -5,23 +5,23 @@ images:
     loadBehavior: mustLoad
   - name: registry.k8s.io/cluster-api/cluster-api-controller:v1.12.11
     loadBehavior: tryLoad
-  - name: registry.k8s.io/cluster-api/cluster-api-controller:v1.13.7
+  - name: registry.k8s.io/cluster-api/cluster-api-controller:v1.13.8
     loadBehavior: tryLoad
-  - name: registry.k8s.io/cluster-api/cluster-api-controller:v1.14.3
+  - name: registry.k8s.io/cluster-api/cluster-api-controller:v1.14.4
     loadBehavior: tryLoad
   - name: registry.k8s.io/cluster-api/kubeadm-bootstrap-controller:v1.12.11
     loadBehavior: tryLoad
-  - name: registry.k8s.io/cluster-api/kubeadm-bootstrap-controller:v1.13.7
+  - name: registry.k8s.io/cluster-api/kubeadm-bootstrap-controller:v1.13.8
     loadBehavior: tryLoad
-  - name: registry.k8s.io/cluster-api/kubeadm-bootstrap-controller:v1.14.3
+  - name: registry.k8s.io/cluster-api/kubeadm-bootstrap-controller:v1.14.4
     loadBehavior: tryLoad
   - name: registry.k8s.io/cluster-api/kubeadm-control-plane-controller:v1.12.11
     loadBehavior: tryLoad
-  - name: registry.k8s.io/cluster-api/kubeadm-control-plane-controller:v1.13.7
+  - name: registry.k8s.io/cluster-api/kubeadm-control-plane-controller:v1.13.8
     loadBehavior: tryLoad
-  - name: registry.k8s.io/cluster-api/kubeadm-control-plane-controller:v1.14.3
+  - name: registry.k8s.io/cluster-api/kubeadm-control-plane-controller:v1.14.4
     loadBehavior: tryLoad
-  - name: registry.k8s.io/cluster-api-helm/cluster-api-helm-controller:v0.6.2
+  - name: registry.k8s.io/cluster-api-helm/cluster-api-helm-controller:v0.6.6
     loadBehavior: tryLoad
 
 providers:
@@ -48,8 +48,8 @@ providers:
         new: "imagePullPolicy: IfNotPresent"
       - old: "- --leader-elect"
         new: "- --leader-elect\n        - --remote-connection-grace-period=3m"
-    - name: v1.13.7
-      value: https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.13.7/core-components.yaml
+    - name: v1.13.8
+      value: https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.13.8/core-components.yaml
       type: url
       contract: v1beta2
       files:
@@ -59,8 +59,8 @@ providers:
         new: "imagePullPolicy: IfNotPresent"
       - old: "- --leader-elect"
         new: "- --leader-elect\n        - --remote-connection-grace-period=3m"
-    - name: v1.14.3
-      value: https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.14.3/core-components.yaml
+    - name: v1.14.4
+      value: https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.14.4/core-components.yaml
       type: url
       contract: v1beta2
       files:
@@ -92,8 +92,8 @@ providers:
       replacements:
       - old: "imagePullPolicy: Always"
         new: "imagePullPolicy: IfNotPresent"
-    - name: v1.13.7
-      value: https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.13.7/bootstrap-components.yaml
+    - name: v1.13.8
+      value: https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.13.8/bootstrap-components.yaml
       type: url
       contract: v1beta2
       files:
@@ -101,8 +101,8 @@ providers:
       replacements:
       - old: "imagePullPolicy: Always"
         new: "imagePullPolicy: IfNotPresent"
-    - name: v1.14.3
-      value: https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.14.3/bootstrap-components.yaml
+    - name: v1.14.4
+      value: https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.14.4/bootstrap-components.yaml
       type: url
       contract: v1beta2
       files:
@@ -132,8 +132,8 @@ providers:
       replacements:
       - old: "imagePullPolicy: Always"
         new: "imagePullPolicy: IfNotPresent"
-    - name: v1.13.7
-      value: https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.13.7/control-plane-components.yaml
+    - name: v1.13.8
+      value: https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.13.8/control-plane-components.yaml
       type: url
       contract: v1beta2
       files:
@@ -141,8 +141,8 @@ providers:
       replacements:
       - old: "imagePullPolicy: Always"
         new: "imagePullPolicy: IfNotPresent"
-    - name: v1.14.3
-      value: https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.14.3/control-plane-components.yaml
+    - name: v1.14.4
+      value: https://github.com/kubernetes-sigs/cluster-api/releases/download/v1.14.4/control-plane-components.yaml
       type: url
       contract: v1beta2
       files:
@@ -281,8 +281,8 @@ providers:
       replacements:
       - old: "imagePullPolicy: Always"
         new: "imagePullPolicy: IfNotPresent"
-    - name: v0.6.2
-      value: https://github.com/kubernetes-sigs/cluster-api-addon-provider-helm/releases/download/v0.6.2/addon-components.yaml
+    - name: v0.6.6
+      value: https://github.com/kubernetes-sigs/cluster-api-addon-provider-helm/releases/download/v0.6.6/addon-components.yaml
       type: url
       contract: v1beta1
       files:
@@ -308,6 +308,16 @@ variables:
   CNI: "${PWD}/templates/addons/calico.yaml"
   ADDONS_PATH: "${PWD}/templates/addons"
   REDACT_LOG_SCRIPT: "${PWD}/hack/log/redact.sh"
+  # KubeRay compatibility test ([KubeRay-Compat]) defaults. Prow jobs override these per version pair.
+  KUBERAY_COMPAT_AKS_KUBERNETES_VERSION: "stable-1.36"
+  KUBERAY_COMPAT_KUBERAY_VERSION: "1.7.0" # Released KubeRay version; KubeRay master isn't supported
+  KUBERAY_COMPAT_RAY_IMAGE: "rayproject/ray:2.58.0"
+  # The upstream tests' 500m Ray head CPU limit crash-loops the head on Dsv3-era CPUs (even 8 vCPU)
+  # due to Ray startup timeouts under CFS throttling; Dasv5 (AMD EPYC 7763) passes unmodified.
+  KUBERAY_COMPAT_NODE_MACHINE_TYPE: "Standard_D4as_v5"
+  KUBERAY_COMPAT_SUITES: "" # Comma-separated subset of scripts/kuberay-compat.sh suites; empty runs all
+  KUBERAY_COMPAT_FEATURE_GATES: "" # Name[=true|false],...; when set, replaces the whole feature gate list
+  KUBERAY_COMPAT_SCRIPT: "${PWD}/scripts/kuberay-compat.sh"
   EXP_AKS_RESOURCE_HEALTH: "true"
   EXP_MACHINE_POOL: "true"
   EXP_CLUSTER_RESOURCE_SET: "true"
@@ -332,11 +342,11 @@ variables:
   WINDOWS_CONTAINERD_URL: "${WINDOWS_CONTAINERD_URL:-}"
   AZURE_CNI_V1_MANIFEST_PATH: "${PWD}/templates/addons/azure-cni-v1.yaml"
   OLD_CAPI_UPGRADE_VERSION: "v1.12.11"
-  LATEST_CAPI_UPGRADE_VERSION: "v1.13.7"
+  LATEST_CAPI_UPGRADE_VERSION: "v1.13.8"
   OLD_PROVIDER_UPGRADE_VERSION: "v1.27.1"
   LATEST_PROVIDER_UPGRADE_VERSION: "v1.28.0"
   OLD_CAAPH_UPGRADE_VERSION: "v0.5.3"
-  LATEST_CAAPH_UPGRADE_VERSION: "v0.6.2"
+  LATEST_CAAPH_UPGRADE_VERSION: "v0.6.6"
   CI_RG: "${CI_RG:-capz-ci}"
   USER_IDENTITY: "${USER_IDENTITY:-cloud-provider-user-identity}"
   EXP_APISERVER_ILB: "true"
@@ -372,6 +382,9 @@ intervals:
   kuberay-cluster/wait-raycluster-ready: ["10m", "10s"]
   kuberay-job/wait-deployment: ["15m", "10s"]
   kuberay-job/wait-rayjob-complete: ["15m", "10s"]
+  kueue-rayjob/wait-deployment: ["15m", "10s"]
+  kueue-rayjob/wait-workload-admitted: ["5m", "5s"]
+  kueue-rayjob/wait-rayjob-complete: ["15m", "10s"]
   csi-migration/wait-controlplane-upgrade: ["60m", "10s"]
   csi-migration/wait-worker-nodes: ["60m", "10s"]
   csi-migration/wait-control-plane: ["60m", "10s"]

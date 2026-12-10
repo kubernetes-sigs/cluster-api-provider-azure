@@ -23,7 +23,9 @@ set -o nounset
 set -o pipefail
 
 # Install kubectl, helm and kustomize
-REPO_ROOT=$(dirname "${BASH_SOURCE[0]}")/..
+# Use an absolute REPO_ROOT so the exported tool paths below keep working after a
+# caller changes directory (e.g. a test command that cds into another repo).
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 KUBECTL="${REPO_ROOT}/hack/tools/bin/kubectl"
 HELM="${REPO_ROOT}/hack/tools/bin/helm"
 KIND="${REPO_ROOT}/hack/tools/bin/kind"

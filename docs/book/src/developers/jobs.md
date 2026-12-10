@@ -84,6 +84,16 @@ To see which test jobs execute which e2e tests, you can click on the links which
   - [periodic-cluster-api-provider-azure-e2e-full]
       * `GINKGO_FOCUS="Workload cluster creation" GINKGO_SKIP="" ./scripts/ci-e2e.sh`
 
+#### KubeRay compatibility
+
+The `[KubeRay-Compat]` e2e path uses the shared `aks-aso-kuberay` flavor.
+It defaults to `AKS_TIER=Standard` and `AKS_SUPPORT_PLAN=KubernetesOfficial`.
+To opt into AKS LTS, set both `AKS_TIER=Premium` and
+`AKS_SUPPORT_PLAN=AKSLongTermSupport` in the job environment.
+Keep `KUBERAY_COMPAT_AKS_KUBERNETES_VERSION=stable-1.34` for the AKS 1.34
+matrix jobs so the existing resolver selects a full patch version available in
+the job's region. That patch must also be offered for LTS.
+
 <!-- links -->
 [pull-cluster-api-provider-azure-build]: https://testgrid.k8s.io/sig-cluster-lifecycle-cluster-api-provider-azure#capz-pr-build-main
 [pull-cluster-api-provider-azure-test]: https://testgrid.k8s.io/sig-cluster-lifecycle-cluster-api-provider-azure#capz-pr-test-main
