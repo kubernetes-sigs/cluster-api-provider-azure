@@ -39,7 +39,8 @@ spec:
         clientId: msi
       sku:
         name: Base
-        tier: Standard
+        tier: ${AKS_TIER:=Standard}
+      supportPlan: ${AKS_SUPPORT_PLAN:=KubernetesOfficial}
       tags:
         buildProvenance: ${BUILD_PROVENANCE}
         creationTimestamp: ${TIMESTAMP}
