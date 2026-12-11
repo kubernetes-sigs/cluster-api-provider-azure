@@ -38,6 +38,14 @@ const validUSSecEnvFile = `{
 	"resourceManagerVMDNSSuffix": "cloudapp.example.com"
 }`
 
+const validASHEnvFile = `{
+	"name": "AzureStack",
+	"resourceManagerEndpoint": "https://management.ash.example.com/",
+	"activeDirectoryEndpoint": "https://login.ash.example.com/",
+	"tokenAudience": "https://management.ash.example.com/",
+	"resourceManagerVMDNSSuffix": "cloudapp.ash.example.com"
+}`
+
 // writeEnvFile writes contents to a temporary environment file and points
 // AZURE_ENVIRONMENT_FILEPATH at it for the duration of the test.
 func writeEnvFile(t *testing.T, g *WithT, contents string) {
@@ -116,7 +124,7 @@ func TestLoadCloudEnvironmentFromFile(t *testing.T) {
 			} else {
 				t.Setenv("AZURE_ENVIRONMENT_FILEPATH", "")
 			}
-			env, err := loadCloudEnvironmentFromFile()
+			env, err := loadCloudEnvironmentFromFile(azure.USSecCloudName)
 			if tt.expectErr {
 				g.Expect(err).To(HaveOccurred())
 				return
@@ -132,7 +140,7 @@ func TestLoadCloudEnvironmentFromFile(t *testing.T) {
 func TestLoadCloudEnvironmentFromFileMissingFile(t *testing.T) {
 	g := NewWithT(t)
 	t.Setenv("AZURE_ENVIRONMENT_FILEPATH", filepath.Join(t.TempDir(), "does-not-exist.json"))
-	_, err := loadCloudEnvironmentFromFile()
+	_, err := loadCloudEnvironmentFromFile(azure.USSecCloudName)
 	g.Expect(err).To(HaveOccurred())
 }
 
@@ -159,4 +167,33 @@ func TestGetSettingsFromEnvironmentUSSecMissingFile(t *testing.T) {
 
 	c := &AzureClients{}
 	g.Expect(c.getSettingsFromEnvironment(azure.USSecCloudName)).NotTo(Succeed())
+}
+
+func TestGetSettingsFromEnvironmentAzureStackHub(t *testing.T) {
+	g := NewWithT(t)
+	writeEnvFile(t, g, validASHEnvFile)
+
+	c := &AzureClients{}
+	g.Expect(c.getSettingsFromEnvironment(azure.AzureStackCloudName)).To(Succeed())
+	g.Expect(c.CloudEnvironment()).To(Equal(azure.AzureStackCloudName))
+	g.Expect(c.ResourceManagerEndpoint).To(Equal("https://management.ash.example.com/"))
+	g.Expect(c.ResourceManagerVMDNSSuffix).To(Equal("cloudapp.ash.example.com"))
+	g.Expect(c.CloudConfiguration()).To(Equal(cloud.Configuration{
+		ActiveDirectoryAuthorityHost: "https://login.ash.example.com/",
+		Services: map[cloud.ServiceName]cloud.ServiceConfiguration{
+			cloud.ResourceManager: {
+				Endpoint: "https://management.ash.example.com/",
+				Audience: "https://management.ash.example.com/",
+			},
+		},
+	}))
+}
+
+func TestGetSettingsFromEnvironmentRejectsUnknownCloud(t *testing.T) {
+	g := NewWithT(t)
+	writeEnvFile(t, g, validASHEnvFile)
+
+	c := &AzureClients{}
+	err := c.getSettingsFromEnvironment("AzureUnrecognizedCloud")
+	g.Expect(err).To(MatchError(ContainSubstring("invalid cloud environment name")))
 }

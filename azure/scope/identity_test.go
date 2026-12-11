@@ -676,6 +676,24 @@ func TestParseCloudType(t *testing.T) {
 			envFile:  validUSSecEnvFile,
 			expected: cloud.Configuration{ActiveDirectoryAuthorityHost: "https://login.example.com/"},
 		},
+		{
+			name:     "Azure Stack alias loads the configured authority",
+			input:    "AZURESTACK",
+			envFile:  validASHEnvFile,
+			expected: cloud.Configuration{ActiveDirectoryAuthorityHost: "https://login.ash.example.com/"},
+		},
+		{
+			name:     "Azure Stack cloud name loads the configured authority",
+			input:    "AzureStackCloud",
+			envFile:  validASHEnvFile,
+			expected: cloud.Configuration{ActiveDirectoryAuthorityHost: "https://login.ash.example.com/"},
+		},
+		{
+			name:     "unknown cloud keeps the public default even when a file is set",
+			input:    "AzurePrivateCloud",
+			envFile:  validASHEnvFile,
+			expected: cloud.AzurePublic,
+		},
 	}
 
 	for _, tt := range tests {
@@ -685,6 +703,8 @@ func TestParseCloudType(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "environment.json")
 				g.Expect(os.WriteFile(path, []byte(tt.envFile), 0o600)).To(Succeed())
 				t.Setenv("AZURE_ENVIRONMENT_FILEPATH", path)
+			} else {
+				t.Setenv("AZURE_ENVIRONMENT_FILEPATH", "")
 			}
 			got, err := parseCloudType(tt.input)
 			if tt.expectErr {

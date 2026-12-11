@@ -101,10 +101,10 @@ func (p *AzureCredentialsProvider) GetTokenCredential(ctx context.Context, resou
 	tracingProvider := azotel.NewTracingProvider(otel.GetTracerProvider(), nil)
 
 	// Every credential type must target the resolved Azure environment (ARM
-	// endpoint, token audience, and AAD authority). For air-gapped clouds such as
-	// USSec (IL6) these values are discovered at runtime and AAD instance
-	// discovery must be disabled, because the public login.microsoftonline.com
-	// metadata endpoint used to validate the authority is unreachable.
+	// endpoint, token audience, and AAD authority). Instance discovery is disabled
+	// for authority hosts outside the known public endpoints, including those
+	// discovered for USSec (IL6) and Azure Stack Hub, because the public
+	// login.microsoftonline.com metadata endpoint may be unreachable.
 	clientOpts := azcore.ClientOptions{
 		TracingProvider: tracingProvider,
 		Cloud: cloud.Configuration{
@@ -311,9 +311,17 @@ func parseCloudType(cloudType string) (cloud.Configuration, error) {
 	case "USGOVERNMENT":
 		return cloud.AzureGovernment, nil
 	case "USSEC": //nolint:goconst
-		env, err := loadCloudEnvironmentFromFile()
+		env, err := loadCloudEnvironmentFromFile(azure.USSecCloudName)
 		if err != nil {
 			return cloud.Configuration{}, errors.Wrap(err, "failed to load cloud environment for USSec")
+		}
+		return cloud.Configuration{
+			ActiveDirectoryAuthorityHost: env.ActiveDirectoryEndpoint,
+		}, nil
+	case "AZURESTACK", "AZURESTACKCLOUD":
+		env, err := loadCloudEnvironmentFromFile(azure.AzureStackCloudName)
+		if err != nil {
+			return cloud.Configuration{}, errors.Wrap(err, "failed to load cloud environment for Azure Stack Hub")
 		}
 		return cloud.Configuration{
 			ActiveDirectoryAuthorityHost: env.ActiveDirectoryEndpoint,

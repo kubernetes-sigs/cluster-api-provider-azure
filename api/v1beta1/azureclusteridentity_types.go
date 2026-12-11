@@ -68,9 +68,10 @@ type AzureClusterIdentitySpec struct {
 	// See the msi-dataplane for more details on UserAssignedIdentityCredentials - https://github.com/Azure/msi-dataplane/blob/main/pkg/dataplane/internal/client/models.go#L125
 	// +optional
 	UserAssignedIdentityCredentialsPath string `json:"userAssignedIdentityCredentialsPath,omitempty"`
-	// UserAssignedIdentityCredentialsCloudType is used with UserAssignedIdentityCredentialsPath to specify the Cloud
-	// type. Can only be one of the following values: public, china, usgovernment, or ussec
-	// If a value is not specified, defaults to public
+	// UserAssignedIdentityCredentialsCloudType is used with UserAssignedIdentityCredentialsPath to specify the cloud
+	// type. Built-in values include public, china, and usgovernment. Use "ussec" for AzureUSSecCloud or
+	// "azurestack" or "azurestackcloud" for AzureStackCloud to load the authority from the
+	// AZURE_ENVIRONMENT_FILEPATH environment file. If a value is not specified, it defaults to public.
 	// +optional
 	UserAssignedIdentityCredentialsCloudType string `json:"userAssignedIdentityCredentialsCloudType,omitempty"`
 	// TenantID is the service principal primary tenant id.
