@@ -18,7 +18,6 @@ package scope
 
 import (
 	"context"
-	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -41,6 +40,15 @@ import (
 
 // AzureSecretKey is the value for they client secret key.
 const AzureSecretKey = "clientSecret"
+
+const (
+	// AzureCertificateKey is the identity Secret key holding a ServicePrincipalCertificate
+	// certificate (PEM or PKCS#12). ASO reads the same key.
+	AzureCertificateKey = "certificate"
+	// AzureCertificatePasswordKey is the identity Secret key holding the password of the
+	// certificate in AzureCertificateKey, if any.
+	AzureCertificatePasswordKey = "password"
+)
 
 // CredentialsProvider defines the behavior for azure identity based credential providers.
 type CredentialsProvider interface {
@@ -144,21 +152,30 @@ func (p *AzureCredentialsProvider) GetTokenCredential(ctx context.Context, resou
 		cred, authErr = p.cache.GetOrStoreClientSecret(p.GetTenantID(), p.Identity.Spec.ClientID, clientSecret, &options)
 
 	case infrav1.ServicePrincipalCertificate:
-		var certsContent []byte
+		var certsContent, certPassword []byte
 		if p.Identity.Spec.CertPath != "" {
+			// spec.certPath comes from the AzureClusterIdentity, so it is only
+			// honored inside operator-allowed directories.
 			var err error
-			certsContent, err = os.ReadFile(p.Identity.Spec.CertPath)
+			certsContent, err = azure.ReadIdentityCertFile(p.Identity.Spec.CertPath)
 			if err != nil {
 				return nil, errors.Wrap(err, "failed to read certificate file")
 			}
 		} else {
-			clientSecret, err := p.GetClientSecret(ctx)
+			secret, err := p.getIdentitySecret(ctx)
 			if err != nil {
 				return nil, errors.Wrap(err, "failed to get client secret")
 			}
-			certsContent = []byte(clientSecret)
+			if legacy := secret.Data[AzureSecretKey]; len(legacy) > 0 {
+				// Keep reading a certificate stored under clientSecret first, as
+				// before, so existing Secrets that also carry other keys behave
+				// the same.
+				certsContent = legacy
+			} else {
+				certsContent, certPassword = ClientCertificateFromSecret(secret)
+			}
 		}
-		cred, authErr = p.cache.GetOrStoreClientCert(p.GetTenantID(), p.Identity.Spec.ClientID, certsContent, nil, &azidentity.ClientCertificateCredentialOptions{
+		cred, authErr = p.cache.GetOrStoreClientCert(p.GetTenantID(), p.Identity.Spec.ClientID, certsContent, certPassword, &azidentity.ClientCertificateCredentialOptions{
 			ClientOptions:            clientOpts,
 			DisableInstanceDiscovery: disableInstanceDiscovery,
 		})
@@ -210,19 +227,43 @@ func (p *AzureCredentialsProvider) GetClientID() string {
 // If using another type of credentials, such a Certificate, we return an empty string.
 func (p *AzureCredentialsProvider) GetClientSecret(ctx context.Context) (string, error) {
 	if p.hasClientSecret() {
-		secretRef := p.Identity.Spec.ClientSecret
-		key := types.NamespacedName{
-			Namespace: secretRef.Namespace,
-			Name:      secretRef.Name,
-		}
-		secret := &corev1.Secret{}
-
-		if err := p.Client.Get(ctx, key, secret); err != nil {
-			return "", errors.Wrap(err, "Unable to fetch ClientSecret")
+		secret, err := p.getIdentitySecret(ctx)
+		if err != nil {
+			return "", err
 		}
 		return string(secret.Data[AzureSecretKey]), nil
 	}
 	return "", nil
+}
+
+// getIdentitySecret fetches the Secret referenced by spec.clientSecret.
+// Every read of that Secret goes through here.
+func (p *AzureCredentialsProvider) getIdentitySecret(ctx context.Context) (*corev1.Secret, error) {
+	secretRef := p.Identity.Spec.ClientSecret
+	key := types.NamespacedName{
+		Namespace: secretRef.Namespace,
+		Name:      secretRef.Name,
+	}
+	secret := &corev1.Secret{}
+
+	if err := p.Client.Get(ctx, key, secret); err != nil {
+		return nil, errors.Wrap(err, "Unable to fetch ClientSecret")
+	}
+	return secret, nil
+}
+
+// ClientCertificateFromSecret returns the certificate and its password from a
+// ServicePrincipalCertificate identity Secret, as ASO reads it: the certificate
+// and password keys, or, when there is no certificate key, a certificate
+// stored under clientSecret with no password.
+func ClientCertificateFromSecret(secret *corev1.Secret) (cert, password []byte) {
+	if cert := secret.Data[AzureCertificateKey]; len(cert) > 0 {
+		if password := secret.Data[AzureCertificatePasswordKey]; len(password) > 0 {
+			return cert, password
+		}
+		return cert, nil
+	}
+	return secret.Data[AzureSecretKey], nil
 }
 
 // GetTenantID returns the Tenant ID associated with the AzureCredentialsProvider's Identity.

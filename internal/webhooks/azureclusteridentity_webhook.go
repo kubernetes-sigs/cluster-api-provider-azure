@@ -44,7 +44,7 @@ var _ admission.Validator[*infrav1.AzureClusterIdentity] = &AzureClusterIdentity
 
 // ValidateCreate implements webhook.CustomValidator so a webhook will be registered for the type.
 func (*AzureClusterIdentityWebhook) ValidateCreate(_ context.Context, c *infrav1.AzureClusterIdentity) (admission.Warnings, error) {
-	return validateAzureClusterIdentity(c)
+	return validateAzureClusterIdentity(nil, c)
 }
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type.
@@ -57,7 +57,7 @@ func (*AzureClusterIdentityWebhook) ValidateUpdate(_ context.Context, old, c *in
 		allErrs = append(allErrs, err)
 	}
 	if len(allErrs) == 0 {
-		return validateAzureClusterIdentity(c)
+		return validateAzureClusterIdentity(old, c)
 	}
 	return nil, apierrors.NewInvalid(infrav1.GroupVersion.WithKind(infrav1.AzureClusterIdentityKind).GroupKind(), c.Name, allErrs)
 }

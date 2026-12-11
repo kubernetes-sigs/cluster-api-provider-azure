@@ -116,6 +116,7 @@ var (
 	timeouts                           reconciler.Timeouts
 	enableTracing                      bool
 	disableControllersOrWebhooks       []string
+	identityCertPathAllowedDirs        []string
 )
 
 // InitFlags initializes all command-line flags.
@@ -268,6 +269,13 @@ func InitFlags(fs *pflag.FlagSet) {
 		"Comma-separated list of controllers or webhooks to disable. The list can contain the following values: DisableASOSecretController,DisableAzureJSONMachineController",
 	)
 
+	fs.StringSliceVar(&identityCertPathAllowedDirs,
+		azure.IdentityCertPathAllowedDirsFlag,
+		[]string{},
+		"Comma-separated list of absolute, non-nested directories, without \"..\", that AzureClusterIdentity spec.certPath may use. "+
+			"Only operator-mounted certificate directories belong here. If unset, spec.certPath is rejected and certificates must be referenced through spec.clientSecret.",
+	)
+
 	flags.AddManagerOptions(fs, &managerOptions)
 
 	feature.MutableGates.AddFlag(fs)
@@ -308,6 +316,11 @@ func main() {
 
 	tlsOptions, metricsOptions, err := flags.GetManagerOptions(managerOptions)
 	if err != nil {
+		setupLog.Error(err, "Unable to start manager: invalid flags")
+		os.Exit(1)
+	}
+
+	if err := azure.SetIdentityCertPathAllowedDirs(identityCertPathAllowedDirs); err != nil {
 		setupLog.Error(err, "Unable to start manager: invalid flags")
 		os.Exit(1)
 	}
