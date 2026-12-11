@@ -367,12 +367,13 @@ func validateManagedClusterNetwork(cli client.Client, labels map[string]string, 
 	}
 
 	if dnsServiceIP != nil {
+		var cidr *net.IPNet
 		if serviceCIDR == "" {
 			allErrs = append(allErrs, field.Required(field.NewPath("Cluster", "spec", "clusterNetwork", "services", "cidrBlocks"), "service CIDR must be specified if specifying DNSServiceIP"))
-		}
-		_, cidr, err := net.ParseCIDR(serviceCIDR)
-		if err != nil {
+		} else if _, parsed, err := net.ParseCIDR(serviceCIDR); err != nil {
 			allErrs = append(allErrs, field.Invalid(field.NewPath("Cluster", "spec", "clusterNetwork", "services", "cidrBlocks"), serviceCIDR, fmt.Sprintf("failed to parse cluster service cidr: %v", err)))
+		} else {
+			cidr = parsed
 		}
 
 		dnsIP := net.ParseIP(*dnsServiceIP)
@@ -380,7 +381,7 @@ func validateManagedClusterNetwork(cli client.Client, labels map[string]string, 
 			allErrs = append(allErrs, field.Invalid(field.NewPath("Cluster", "spec", "clusterNetwork", "services", "dnsServiceIP"), *dnsServiceIP, "must be a valid IP address"))
 		}
 
-		if dnsIP != nil && !cidr.Contains(dnsIP) {
+		if dnsIP != nil && cidr != nil && !cidr.Contains(dnsIP) {
 			allErrs = append(allErrs, field.Invalid(field.NewPath("Cluster", "spec", "clusterNetwork", "services", "cidrBlocks"), serviceCIDR, "DNSServiceIP must reside within the associated cluster serviceCIDR"))
 		}
 
