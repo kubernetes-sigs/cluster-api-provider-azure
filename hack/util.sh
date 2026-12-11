@@ -70,6 +70,19 @@ capz::util::should_build_ccm() {
     echo "false"
 }
 
+# capz::util::select_region takes one region, or a list of regions separated
+# by commas and/or whitespace (e.g. "uksouth,switzerlandnorth"), and prints one
+# of them chosen uniformly at random. A single region is printed unchanged.
+capz::util::select_region() {
+    local -a regions
+    read -r -a regions <<< "${1//,/ }"
+    if [[ ${#regions[@]} -eq 0 ]]; then
+        echo "capz::util::select_region: no region given" >&2
+        return 1
+    fi
+    echo "${regions[${RANDOM} % ${#regions[@]}]}"
+}
+
 # all test regions must support AvailabilityZones
 capz::util::get_random_region() {
     # Regions appear more than once to represent the approximate relative amount
