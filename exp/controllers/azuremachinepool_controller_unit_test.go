@@ -37,7 +37,6 @@ func Test_newAzureMachinePoolService(t *testing.T) {
 	defer mockCtrl.Finish()
 
 	cluster := newAzureCluster("fakeCluster")
-	cluster.Spec.ResourceGroup = "resourceGroup"
 	cluster.Spec.Location = "test-location"
 	cluster.Spec.ResourceGroup = "my-rg"
 	cluster.Spec.SubscriptionID = "123"
@@ -52,8 +51,6 @@ func Test_newAzureMachinePoolService(t *testing.T) {
 	clusterMock.EXPECT().Token().AnyTimes()
 	clusterMock.EXPECT().Location().Return(cluster.Spec.Location)
 	clusterMock.EXPECT().HashKey().Return("fakeCluster")
-	clusterMock.EXPECT().CloudEnvironment().AnyTimes()
-	clusterMock.EXPECT().Token().AnyTimes()
 	clusterMock.EXPECT().DefaultedAzureCallTimeout().AnyTimes()
 
 	mps := &scope.MachinePoolScope{
@@ -70,7 +67,7 @@ func Test_newAzureMachinePoolService(t *testing.T) {
 	g := NewWithT(t)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(subject).NotTo(BeNil())
-	g.Expect(subject.services).NotTo(BeEmpty())
+	g.Expect(subject.services).To(HaveLen(3))
 	g.Expect(subject.skuCache).NotTo(BeNil())
 }
 
