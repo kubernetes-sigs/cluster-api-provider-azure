@@ -19,7 +19,7 @@ spec:
       serviceAccountName: cluster-autoscaler
       containers:
         - name: cluster-autoscaler
-          image: registry.k8s.io/autoscaling/cluster-autoscaler:v1.33.3
+          image: registry.k8s.io/autoscaling/cluster-autoscaler:v1.35.3
           command:
             - /cluster-autoscaler
             - --cloud-provider=clusterapi

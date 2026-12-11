@@ -31,6 +31,20 @@ This feature requires cluster-autoscaler with the Cluster API cloud provider. Fo
 
 </aside>
 
+### Cluster Autoscaler Version
+
+With Cluster API v1beta2, a MachineDeployment's `infrastructureRef` carries only `apiGroup`, not `apiVersion`.
+cluster-autoscaler releases before v1.35.1 resolve the reference using the API group's preferred version, which
+is the newest version served by any CRD in `infrastructure.cluster.x-k8s.io`. When that group serves more than
+one version, for example after experimental CAPZ CRDs in a newer API version are installed, the preferred
+version may not serve `AzureMachineTemplate`, and those releases cannot read the template.
+
+Use a cluster-autoscaler release that looks up the version that serves the referenced kind: v1.35.1 or later
+on the 1.35 line, or a newer minor release, matching the workload cluster's Kubernetes minor version. With an
+older release, while the management cluster still serves `cluster.x-k8s.io/v1beta1`, set the
+`CAPI_VERSION=v1beta1` environment variable on the cluster-autoscaler Deployment so it reads v1beta1
+MachineDeployments, whose `infrastructureRef` includes `apiVersion`.
+
 ## How It Works
 
 CAPZ's AzureMachineTemplate controller automatically populates status fields when a template is created or reconciled:
