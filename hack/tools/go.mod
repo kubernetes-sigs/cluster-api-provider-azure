@@ -2,7 +2,7 @@ module sigs.k8s.io/cluster-api-provider-azure/hack/tools
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require sigs.k8s.io/cluster-api/hack/tools v0.0.0-20260421174953-885ecda79de4
 
