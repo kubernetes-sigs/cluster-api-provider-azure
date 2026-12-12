@@ -38,6 +38,19 @@ const validUSSecEnvFile = `{
 	"resourceManagerVMDNSSuffix": "cloudapp.example.com"
 }`
 
+// validUSNatEnvFile is a sample Azure environment file for the USNat (IL7)
+// cloud. The endpoints use example.net placeholders rather than real IL7
+// domains so the fixture is safe to commit. They are deliberately different
+// from the USSec fixture, and the token audience differs from the resource
+// manager endpoint, so a test fails if a value is read from the wrong field.
+const validUSNatEnvFile = `{
+	"name": "AzureUSNatCloud",
+	"resourceManagerEndpoint": "https://management.example.net/",
+	"activeDirectoryEndpoint": "https://login.example.net/",
+	"tokenAudience": "https://audience.example.net/",
+	"resourceManagerVMDNSSuffix": "cloudapp.example.net"
+}`
+
 // writeEnvFile writes contents to a temporary environment file and points
 // AZURE_ENVIRONMENT_FILEPATH at it for the duration of the test.
 func writeEnvFile(t *testing.T, g *WithT, contents string) {
@@ -58,12 +71,20 @@ func TestLoadCloudEnvironmentFromFile(t *testing.T) {
 		expectedAud string
 	}{
 		{
-			name:        "valid environment file loads all endpoints",
+			name:        "valid USSec environment file loads all endpoints",
 			contents:    validUSSecEnvFile,
 			setEnv:      true,
 			expectedRM:  "https://management.example.com/",
 			expectedAD:  "https://login.example.com/",
 			expectedAud: "https://management.example.com/",
+		},
+		{
+			name:        "valid USNat environment file loads all endpoints",
+			contents:    validUSNatEnvFile,
+			setEnv:      true,
+			expectedRM:  "https://management.example.net/",
+			expectedAD:  "https://login.example.net/",
+			expectedAud: "https://audience.example.net/",
 		},
 		{
 			name:      "unset environment variable returns an error",
@@ -136,27 +157,60 @@ func TestLoadCloudEnvironmentFromFileMissingFile(t *testing.T) {
 	g.Expect(err).To(HaveOccurred())
 }
 
-func TestGetSettingsFromEnvironmentUSSec(t *testing.T) {
-	g := NewWithT(t)
-	writeEnvFile(t, g, validUSSecEnvFile)
+func TestGetSettingsFromEnvironmentAirGapped(t *testing.T) {
+	tests := []struct {
+		name             string
+		cloudName        string
+		envFile          string
+		expectedRM       string
+		expectedVMDNS    string
+		expectedAD       string
+		expectedAudience string
+	}{
+		{
+			name:             "USSec",
+			cloudName:        azure.USSecCloudName,
+			envFile:          validUSSecEnvFile,
+			expectedRM:       "https://management.example.com/",
+			expectedVMDNS:    "cloudapp.example.com",
+			expectedAD:       "https://login.example.com/",
+			expectedAudience: "https://management.example.com/",
+		},
+		{
+			name:             "USNat",
+			cloudName:        azure.USNatCloudName,
+			envFile:          validUSNatEnvFile,
+			expectedRM:       "https://management.example.net/",
+			expectedVMDNS:    "cloudapp.example.net",
+			expectedAD:       "https://login.example.net/",
+			expectedAudience: "https://audience.example.net/",
+		},
+	}
 
-	c := &AzureClients{}
-	g.Expect(c.getSettingsFromEnvironment(azure.USSecCloudName)).To(Succeed())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			writeEnvFile(t, g, tt.envFile)
 
-	g.Expect(c.CloudEnvironment()).To(Equal(azure.USSecCloudName))
-	g.Expect(c.ResourceManagerEndpoint).To(Equal("https://management.example.com/"))
-	g.Expect(c.ResourceManagerVMDNSSuffix).To(Equal("cloudapp.example.com"))
+			c := &AzureClients{}
+			g.Expect(c.getSettingsFromEnvironment(tt.cloudName)).To(Succeed())
 
-	cfg := c.CloudConfiguration()
-	g.Expect(cfg.ActiveDirectoryAuthorityHost).To(Equal("https://login.example.com/"))
-	g.Expect(cfg.Services[cloud.ResourceManager].Endpoint).To(Equal("https://management.example.com/"))
-	g.Expect(cfg.Services[cloud.ResourceManager].Audience).To(Equal("https://management.example.com/"))
-}
+			g.Expect(c.CloudEnvironment()).To(Equal(tt.cloudName))
+			g.Expect(c.ResourceManagerEndpoint).To(Equal(tt.expectedRM))
+			g.Expect(c.ResourceManagerVMDNSSuffix).To(Equal(tt.expectedVMDNS))
 
-func TestGetSettingsFromEnvironmentUSSecMissingFile(t *testing.T) {
-	g := NewWithT(t)
-	t.Setenv("AZURE_ENVIRONMENT_FILEPATH", "")
+			cfg := c.CloudConfiguration()
+			g.Expect(cfg.ActiveDirectoryAuthorityHost).To(Equal(tt.expectedAD))
+			g.Expect(cfg.Services[cloud.ResourceManager].Endpoint).To(Equal(tt.expectedRM))
+			g.Expect(cfg.Services[cloud.ResourceManager].Audience).To(Equal(tt.expectedAudience))
+		})
 
-	c := &AzureClients{}
-	g.Expect(c.getSettingsFromEnvironment(azure.USSecCloudName)).NotTo(Succeed())
+		t.Run(tt.name+" missing environment file", func(t *testing.T) {
+			g := NewWithT(t)
+			t.Setenv("AZURE_ENVIRONMENT_FILEPATH", "")
+
+			c := &AzureClients{}
+			g.Expect(c.getSettingsFromEnvironment(tt.cloudName)).To(MatchError(ContainSubstring(tt.cloudName)))
+		})
+	}
 }
