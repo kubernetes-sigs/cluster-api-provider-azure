@@ -104,10 +104,12 @@ setup() {
     )}"
     export AZURE_RESOURCE_GROUP="${CLUSTER_NAME}"
     if [ "${WORKER_MACHINE_COUNT}" -gt "10" ]; then
-        export AZURE_LOCATION="${AZURE_LOCATION:-$(capz::util::get_random_region_load)}"
+        AZURE_LOCATION="$(capz::util::select_region "${AZURE_LOCATION:-$(capz::util::default_regions_load)}")"
+        export AZURE_LOCATION
         echo "Using AZURE_LOCATION: ${AZURE_LOCATION}"
     else
-        export AZURE_LOCATION="${AZURE_LOCATION:-$(capz::util::get_random_region)}"
+        AZURE_LOCATION="$(capz::util::select_region "${AZURE_LOCATION:-$(capz::util::default_regions)}")"
+        export AZURE_LOCATION
         echo "Using AZURE_LOCATION: ${AZURE_LOCATION}"
     fi
     # TODO these AZURE_LOCATION_* overrides may have the effect of

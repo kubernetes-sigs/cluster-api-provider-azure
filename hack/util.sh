@@ -70,10 +70,28 @@ capz::util::should_build_ccm() {
     echo "false"
 }
 
+# capz::util::select_region takes one region, or a list of regions separated
+# by commas and/or whitespace (e.g. "uksouth,switzerlandnorth"), and prints one
+# of them chosen at random. Each entry has equal odds, so a region listed more
+# than once is picked proportionally more often. A single region is printed
+# unchanged.
+capz::util::select_region() {
+    local -a regions
+    read -r -a regions <<< "${1//,/ }"
+    if [[ ${#regions[@]} -eq 0 ]]; then
+        echo "capz::util::select_region: no region given" >&2
+        return 1
+    fi
+    echo "${regions[${RANDOM} % ${#regions[@]}]}"
+}
+
+# capz::util::default_regions prints the default AZURE_LOCATION candidates as
+# a space-separated list, for capz::util::select_region to pick from.
 # all test regions must support AvailabilityZones
-capz::util::get_random_region() {
+capz::util::default_regions() {
     # Regions appear more than once to represent the approximate relative amount
-    # of Standard BS v2 quota in each region.
+    # of Standard BS v2 quota in each region; capz::util::select_region picks
+    # each entry with equal odds, so the repeats weight the choice.
     local REGIONS=(
       "australiaeast"
       "canadacentral" "canadacentral" "canadacentral"
@@ -82,7 +100,7 @@ capz::util::get_random_region() {
       "switzerlandnorth" "switzerlandnorth" "switzerlandnorth"
       "uksouth"
     )
-    echo "${REGIONS[${RANDOM} % ${#REGIONS[@]}]}"
+    echo "${REGIONS[*]}"
 }
 # all regions below must have GPU availability for the chosen GPU VM SKU
 capz::util::get_random_region_gpu() {
@@ -94,10 +112,13 @@ capz::util::get_random_region_edgezone() {
     local REGIONS=("canadacentral")
     echo "${REGIONS[${RANDOM} % ${#REGIONS[@]}]}"
 }
+# capz::util::default_regions_load prints the default AZURE_LOCATION candidates
+# for load tests (more than 10 worker machines) as a space-separated list, for
+# capz::util::select_region to pick from.
 # all regions below must have sufficient quota to run load tests
-capz::util::get_random_region_load() {
+capz::util::default_regions_load() {
     local REGIONS=("canadacentral" "francecentral" "northeurope")
-    echo "${REGIONS[${RANDOM} % ${#REGIONS[@]}]}"
+    echo "${REGIONS[*]}"
 }
 
 capz::util::generate_ssh_key() {
