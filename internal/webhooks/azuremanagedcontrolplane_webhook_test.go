@@ -24,6 +24,7 @@ import (
 	"github.com/onsi/gomega/format"
 	"github.com/pkg/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	utilfeature "k8s.io/component-base/featuregate/testing"
 	"k8s.io/utils/ptr"
@@ -31,6 +32,7 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	capifeature "sigs.k8s.io/cluster-api/feature"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-azure/feature"
@@ -2441,6 +2443,72 @@ func TestAzureManagedControlPlane_ValidateUpdate(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "AzureManagedControlPlane EnablePrivateCluster is immutable when APIServerAccessProfile is already set",
+			oldAMCP: &infrav1.AzureManagedControlPlane{
+				Spec: infrav1.AzureManagedControlPlaneSpec{
+					AzureManagedControlPlaneClassSpec: infrav1.AzureManagedControlPlaneClassSpec{
+						DNSServiceIP: ptr.To("192.168.0.10"),
+						Version:      "v1.18.0",
+						APIServerAccessProfile: &infrav1.APIServerAccessProfile{
+							APIServerAccessProfileClassSpec: infrav1.APIServerAccessProfileClassSpec{
+								EnablePrivateCluster: ptr.To(true),
+							},
+						},
+					},
+				},
+			},
+			amcp: &infrav1.AzureManagedControlPlane{
+				Spec: infrav1.AzureManagedControlPlaneSpec{
+					AzureManagedControlPlaneClassSpec: infrav1.AzureManagedControlPlaneClassSpec{
+						DNSServiceIP: ptr.To("192.168.0.10"),
+						Version:      "v1.18.0",
+						APIServerAccessProfile: &infrav1.APIServerAccessProfile{
+							APIServerAccessProfileClassSpec: infrav1.APIServerAccessProfileClassSpec{
+								EnablePrivateCluster: ptr.To(false),
+							},
+						},
+					},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "AzureManagedControlPlane AuthorizedIPRanges is mutable when APIServerAccessProfile is already set",
+			oldAMCP: &infrav1.AzureManagedControlPlane{
+				Spec: infrav1.AzureManagedControlPlaneSpec{
+					AzureManagedControlPlaneClassSpec: infrav1.AzureManagedControlPlaneClassSpec{
+						DNSServiceIP: ptr.To("192.168.0.10"),
+						Version:      "v1.18.0",
+						APIServerAccessProfile: &infrav1.APIServerAccessProfile{
+							APIServerAccessProfileClassSpec: infrav1.APIServerAccessProfileClassSpec{
+								EnablePrivateCluster:           ptr.To(true),
+								PrivateDNSZone:                 ptr.To("System"),
+								EnablePrivateClusterPublicFQDN: ptr.To(true),
+							},
+							AuthorizedIPRanges: []string{"192.168.0.1/32"},
+						},
+					},
+				},
+			},
+			amcp: &infrav1.AzureManagedControlPlane{
+				Spec: infrav1.AzureManagedControlPlaneSpec{
+					AzureManagedControlPlaneClassSpec: infrav1.AzureManagedControlPlaneClassSpec{
+						DNSServiceIP: ptr.To("192.168.0.10"),
+						Version:      "v1.18.0",
+						APIServerAccessProfile: &infrav1.APIServerAccessProfile{
+							APIServerAccessProfileClassSpec: infrav1.APIServerAccessProfileClassSpec{
+								EnablePrivateCluster:           ptr.To(true),
+								PrivateDNSZone:                 ptr.To("System"),
+								EnablePrivateClusterPublicFQDN: ptr.To(true),
+							},
+							AuthorizedIPRanges: []string{"192.168.0.2/32"},
+						},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
 			name: "AzureManagedControlPlane AuthorizedIPRanges is mutable",
 			oldAMCP: &infrav1.AzureManagedControlPlane{
 				Spec: infrav1.AzureManagedControlPlaneSpec{
@@ -4174,6 +4242,124 @@ func TestValidateAMCPVirtualNetwork(t *testing.T) {
 				g.Expect(errs[0].Detail).To(Equal(tc.wantErr))
 			} else {
 				g.Expect(err).NotTo(HaveOccurred())
+			}
+		})
+	}
+}
+
+func TestValidateManagedClusterNetwork(t *testing.T) {
+	type fieldErr struct {
+		errType field.ErrorType
+		field   string
+	}
+	const (
+		servicesField = "Cluster.spec.clusterNetwork.services.cidrBlocks"
+		podsField     = "Cluster.spec.clusterNetwork.pods.cidrBlocks"
+	)
+	clusterLabels := map[string]string{clusterv1.ClusterNameLabel: "test-cluster"}
+	newCluster := func(serviceCIDRs, podCIDRs []string) *clusterv1.Cluster {
+		return &clusterv1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
+			Spec: clusterv1.ClusterSpec{
+				ClusterNetwork: clusterv1.ClusterNetwork{
+					Services: clusterv1.NetworkRanges{CIDRBlocks: serviceCIDRs},
+					Pods:     clusterv1.NetworkRanges{CIDRBlocks: podCIDRs},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name         string
+		labels       map[string]string
+		cluster      *clusterv1.Cluster
+		dnsServiceIP *string
+		subnet       infrav1.ManagedControlPlaneSubnet
+		wantErrs     []fieldErr
+		wantDetail   string
+	}{
+		{
+			name:         "no cluster name label skips validation",
+			cluster:      newCluster(nil, nil),
+			dnsServiceIP: ptr.To("10.0.0.10"),
+		},
+		{
+			name:     "owner cluster not found",
+			labels:   clusterLabels,
+			wantErrs: []fieldErr{{field.ErrorTypeInternal, "Cluster.spec.clusterNetwork"}},
+		},
+		{
+			name:         "DNSServiceIP inside the service CIDR",
+			labels:       clusterLabels,
+			cluster:      newCluster([]string{"10.0.0.0/16"}, []string{"192.168.0.0/16"}),
+			dnsServiceIP: ptr.To("10.0.0.10"),
+		},
+		{
+			name:     "more than one service CIDR",
+			labels:   clusterLabels,
+			cluster:  newCluster([]string{"10.0.0.0/16", "10.1.0.0/16"}, nil),
+			wantErrs: []fieldErr{{field.ErrorTypeTooMany, servicesField}},
+		},
+		{
+			name:     "more than one pod CIDR",
+			labels:   clusterLabels,
+			cluster:  newCluster(nil, []string{"192.168.0.0/16", "192.169.0.0/16"}),
+			wantErrs: []fieldErr{{field.ErrorTypeTooMany, podsField}},
+		},
+		{
+			name:         "DNSServiceIP without a service CIDR",
+			labels:       clusterLabels,
+			cluster:      newCluster(nil, nil),
+			dnsServiceIP: ptr.To("10.0.0.10"),
+			wantErrs:     []fieldErr{{field.ErrorTypeRequired, servicesField}},
+		},
+		{
+			name:         "DNSServiceIP with an invalid service CIDR",
+			labels:       clusterLabels,
+			cluster:      newCluster([]string{"not-a-cidr"}, nil),
+			dnsServiceIP: ptr.To("10.0.0.10"),
+			wantErrs:     []fieldErr{{field.ErrorTypeInvalid, servicesField}},
+			wantDetail:   "failed to parse cluster service cidr",
+		},
+		{
+			name:         "DNSServiceIP outside the service CIDR",
+			labels:       clusterLabels,
+			cluster:      newCluster([]string{"10.0.0.0/16"}, nil),
+			dnsServiceIP: ptr.To("10.1.0.10"),
+			wantErrs:     []fieldErr{{field.ErrorTypeInvalid, servicesField}},
+			wantDetail:   "DNSServiceIP must reside within",
+		},
+		{
+			name:    "invalid private endpoint in the subnet",
+			labels:  clusterLabels,
+			cluster: newCluster(nil, nil),
+			subnet: infrav1.ManagedControlPlaneSubnet{
+				CIDRBlock:        "10.0.0.0/24",
+				PrivateEndpoints: infrav1.PrivateEndpoints{{Name: "my-pe"}},
+			},
+			wantErrs: []fieldErr{{field.ErrorTypeInvalid, "spec.VirtualNetwork.Subnet.PrivateEndpoints[0]"}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			scheme := runtime.NewScheme()
+			g.Expect(clusterv1.AddToScheme(scheme)).To(Succeed())
+			builder := fake.NewClientBuilder().WithScheme(scheme)
+			if tc.cluster != nil {
+				builder = builder.WithObjects(tc.cluster)
+			}
+
+			errs := validateManagedClusterNetwork(builder.Build(), tc.labels, "default", tc.dnsServiceIP, tc.subnet, field.NewPath("spec"))
+
+			var got []fieldErr
+			for _, err := range errs {
+				got = append(got, fieldErr{err.Type, err.Field})
+			}
+			g.Expect(got).To(Equal(tc.wantErrs))
+			if tc.wantDetail != "" {
+				g.Expect(errs).To(ContainElement(HaveField("Detail", ContainSubstring(tc.wantDetail))))
 			}
 		})
 	}
