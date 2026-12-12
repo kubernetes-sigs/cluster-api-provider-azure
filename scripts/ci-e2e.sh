@@ -63,7 +63,8 @@ fi
 
 export GINKGO_NODES=10
 
-export AZURE_LOCATION="${AZURE_LOCATION:-$(capz::util::get_random_region)}"
+AZURE_LOCATION="$(capz::util::select_region "${AZURE_LOCATION:-$(capz::util::default_regions)}")"
+export AZURE_LOCATION
 export AZURE_LOCATION_GPU="${AZURE_LOCATION_GPU:-$(capz::util::get_random_region_gpu)}"
 export AZURE_LOCATION_EDGEZONE="${AZURE_LOCATION_EDGEZONE:-$(capz::util::get_random_region_edgezone)}"
 export AZURE_CONTROL_PLANE_MACHINE_TYPE="${AZURE_CONTROL_PLANE_MACHINE_TYPE:-"Standard_D2s_v3"}"
