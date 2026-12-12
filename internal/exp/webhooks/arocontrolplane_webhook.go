@@ -82,16 +82,23 @@ func validateAROControlPlane(m *controlplanev1beta2.AROControlPlane) error {
 
 	resources, errs := validateEmbeddedResources(m.Spec.Resources, resourcesPath)
 	allErrs = append(allErrs, errs...)
+	hasCluster := false
 	for _, r := range resources {
 		if !r.isARO(hcpOpenShiftClusterKind) {
 			continue
 		}
+		hasCluster = true
 		allErrs = append(allErrs, validateHcpOpenShiftClusterName(r)...)
 		// Without identityRef, CAPZ has no Azure credentials to create or rotate the KMS key, so the key version
 		// must be supplied by the user.
 		if m.Spec.IdentityRef == nil {
 			allErrs = append(allErrs, validateEncryptionKeyVersion(r)...)
 		}
+	}
+	// A malformed entry is reported above and may be the intended cluster, so only require one when all entries parse.
+	if !hasCluster && len(errs) == 0 {
+		allErrs = append(allErrs, field.Required(resourcesPath,
+			"at least one "+hcpOpenShiftClusterKind+" resource from the "+aroHCPGroup+" group must be specified"))
 	}
 	return allErrs.ToAggregate()
 }
