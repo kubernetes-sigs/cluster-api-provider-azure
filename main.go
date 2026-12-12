@@ -57,7 +57,9 @@ import (
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-azure/azure"
 	"sigs.k8s.io/cluster-api-provider-azure/controllers"
+	cplanev1beta2exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/controlplane/v1beta2"
 	infrav1exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta1"
+	infrav1beta2exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta2"
 	infrav1controllersexp "sigs.k8s.io/cluster-api-provider-azure/exp/controllers"
 	"sigs.k8s.io/cluster-api-provider-azure/feature"
 	"sigs.k8s.io/cluster-api-provider-azure/internal/asomigration"
@@ -79,6 +81,8 @@ func init() {
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = infrav1.AddToScheme(scheme)
 	_ = infrav1exp.AddToScheme(scheme)
+	_ = cplanev1beta2exp.AddToScheme(scheme)
+	_ = infrav1beta2exp.AddToScheme(scheme)
 	_ = clusterv1.AddToScheme(scheme)
 	_ = bootstrapv1.AddToScheme(scheme)
 	_ = asoresourcesv1.AddToScheme(scheme)
@@ -607,6 +611,12 @@ func registerControllers(ctx context.Context, mgr manager.Manager) {
 	}
 
 	var workloadClusterCache clustercache.ClusterCache
+	getWorkloadClusterCache := func() clustercache.ClusterCache {
+		if workloadClusterCache == nil {
+			workloadClusterCache = newWorkloadClusterCache(ctx, mgr)
+		}
+		return workloadClusterCache
+	}
 	if feature.Gates.Enabled(feature.ASOAPI) {
 		if err := (&controllers.AzureASOManagedClusterReconciler{
 			Client:           mgr.GetClient(),
@@ -625,14 +635,10 @@ func registerControllers(ctx context.Context, mgr manager.Manager) {
 			os.Exit(1)
 		}
 
-		if workloadClusterCache == nil {
-			workloadClusterCache = newWorkloadClusterCache(ctx, mgr)
-		}
-
 		if err := (&controllers.AzureASOManagedMachinePoolReconciler{
 			Client:           mgr.GetClient(),
 			WatchFilterValue: watchFilterValue,
-			Tracker:          workloadClusterCache,
+			Tracker:          getWorkloadClusterCache(),
 		}).SetupWithManager(ctx, mgr, controller.Options{MaxConcurrentReconciles: azureMachinePoolConcurrency}); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "AzureASOManagedMachinePool")
 			os.Exit(1)
@@ -737,6 +743,23 @@ func registerWebhooks(mgr manager.Manager) {
 			setupLog.Error(err, "unable to create webhook", "webhook", "AzureASOManagedMachinePool")
 			os.Exit(1)
 		}
+	}
+
+	// The ARO webhooks are registered regardless of the ARO feature gate, because their webhook configurations
+	// are always installed. They reject creates while the gate is disabled and allow cleanup of existing objects.
+	if err := (&expwebhooks.AROClusterWebhook{}).SetupWebhookWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create webhook", "webhook", "AROCluster")
+		os.Exit(1)
+	}
+
+	if err := (&expwebhooks.AROMachinePoolWebhook{}).SetupWebhookWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create webhook", "webhook", "AROMachinePool")
+		os.Exit(1)
+	}
+
+	if err := (&expwebhooks.AROControlPlaneWebhook{}).SetupWebhookWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create webhook", "webhook", "AROControlPlane")
+		os.Exit(1)
 	}
 
 	if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {

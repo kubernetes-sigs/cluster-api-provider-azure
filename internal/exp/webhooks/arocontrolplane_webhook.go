@@ -1,0 +1,132 @@
+/*
+Copyright 2025 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package webhooks
+
+import (
+	"context"
+	"reflect"
+	"strings"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/validation/field"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
+
+	controlplanev1beta2 "sigs.k8s.io/cluster-api-provider-azure/exp/api/controlplane/v1beta2"
+	"sigs.k8s.io/cluster-api-provider-azure/feature"
+)
+
+// SetupWebhookWithManager sets up and registers the webhook with the manager.
+func (mw *AROControlPlaneWebhook) SetupWebhookWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewWebhookManagedBy(mgr, &controlplanev1beta2.AROControlPlane{}).
+		WithValidator(mw).
+		Complete()
+}
+
+// +kubebuilder:webhook:verbs=create;update,path=/validate-controlplane-cluster-x-k8s-io-v1beta2-arocontrolplane,mutating=false,failurePolicy=fail,groups=controlplane.cluster.x-k8s.io,resources=arocontrolplanes,versions=v1beta2,name=validation.arocontrolplanes.controlplane.cluster.x-k8s.io,sideEffects=None,admissionReviewVersions=v1
+
+// AROControlPlaneWebhook implements a validating webhook for AROControlPlane.
+// It is registered regardless of the ARO feature gate so the installed webhook configuration always has a
+// handler: creates are rejected while the gate is disabled, and existing objects can still be updated and deleted.
+type AROControlPlaneWebhook struct{}
+
+var _ admission.Validator[*controlplanev1beta2.AROControlPlane] = &AROControlPlaneWebhook{}
+
+// ValidateCreate implements admission.Validator.
+func (mw *AROControlPlaneWebhook) ValidateCreate(_ context.Context, m *controlplanev1beta2.AROControlPlane) (admission.Warnings, error) {
+	if !feature.Gates.Enabled(feature.ARO) {
+		return nil, aroFeatureDisabledError()
+	}
+	return nil, validateAROControlPlane(m)
+}
+
+// ValidateUpdate implements admission.Validator.
+func (mw *AROControlPlaneWebhook) ValidateUpdate(_ context.Context, oldObj, newObj *controlplanev1beta2.AROControlPlane) (admission.Warnings, error) {
+	// Metadata and status changes, such as finalizer removal during cleanup, are always allowed.
+	if reflect.DeepEqual(oldObj.Spec, newObj.Spec) {
+		return nil, nil
+	}
+	return nil, validateAROControlPlane(newObj)
+}
+
+// ValidateDelete implements admission.Validator.
+func (mw *AROControlPlaneWebhook) ValidateDelete(_ context.Context, _ *controlplanev1beta2.AROControlPlane) (admission.Warnings, error) {
+	return nil, nil
+}
+
+// validateAROControlPlane validates the identity reference and the embedded resources of an AROControlPlane.
+func validateAROControlPlane(m *controlplanev1beta2.AROControlPlane) error {
+	resourcesPath := field.NewPath("spec", "resources")
+	if len(m.Spec.Resources) == 0 {
+		return field.ErrorList{field.Required(resourcesPath, "at least one resource must be specified")}.ToAggregate()
+	}
+
+	var allErrs field.ErrorList
+	if m.Spec.IdentityRef != nil && m.Spec.IdentityRef.Name == "" {
+		allErrs = append(allErrs, field.Invalid(field.NewPath("spec", "identityRef", "name"), m.Spec.IdentityRef.Name, "cannot be empty"))
+	}
+
+	resources, errs := validateEmbeddedResources(m.Spec.Resources, resourcesPath)
+	allErrs = append(allErrs, errs...)
+	for _, r := range resources {
+		if !r.isARO(hcpOpenShiftClusterKind) {
+			continue
+		}
+		allErrs = append(allErrs, validateHcpOpenShiftClusterName(r)...)
+		// Without identityRef, CAPZ has no Azure credentials to create or rotate the KMS key, so the key version
+		// must be supplied by the user.
+		if m.Spec.IdentityRef == nil {
+			allErrs = append(allErrs, validateEncryptionKeyVersion(r)...)
+		}
+	}
+	return allErrs.ToAggregate()
+}
+
+// validateHcpOpenShiftClusterName rejects Azure cluster names containing the reserved words "microsoft" or
+// "windows". The Azure name is spec.azureName, or metadata.name when azureName is not set.
+func validateHcpOpenShiftClusterName(r embeddedResource) field.ErrorList {
+	name, path := r.obj.GetName(), r.path.Child("metadata", "name")
+	if azureName, _, _ := unstructured.NestedString(r.obj.Object, "spec", "azureName"); azureName != "" {
+		name, path = azureName, r.path.Child("spec", "azureName")
+	}
+	if lName := strings.ToLower(name); strings.Contains(lName, "microsoft") || strings.Contains(lName, "windows") {
+		return field.ErrorList{field.Invalid(path, name,
+			"cluster name is invalid because 'MICROSOFT' and 'WINDOWS' can't be used as either a whole word or a substring in the name")}
+	}
+	return nil
+}
+
+// validateEncryptionKeyVersion requires spec.properties.etcd.dataEncryption.customerManaged.kms.activeKey.version
+// when KMS encryption is configured on an HcpOpenShiftCluster.
+func validateEncryptionKeyVersion(r embeddedResource) field.ErrorList {
+	kmsFields := []string{"spec", "properties", "etcd", "dataEncryption", "customerManaged", "kms"}
+	kms, found, _ := unstructured.NestedMap(r.obj.Object, kmsFields...)
+	if !found || kms == nil {
+		return nil
+	}
+
+	activeKeyPath := r.path.Child(kmsFields[0], kmsFields[1:]...).Child("activeKey")
+	activeKey, ok := kms["activeKey"].(map[string]any)
+	if !ok {
+		return field.ErrorList{field.Required(activeKeyPath, "activeKey is required when KMS encryption is configured")}
+	}
+	if version, _ := activeKey["version"].(string); version == "" {
+		return field.ErrorList{field.Required(activeKeyPath.Child("version"),
+			"activeKey.version is required when identityRef is not set - CAPZ cannot auto-create or propagate the encryption key without Azure credentials")}
+	}
+	return nil
+}
