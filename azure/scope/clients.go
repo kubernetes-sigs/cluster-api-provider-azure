@@ -24,13 +24,36 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
+	"k8s.io/client-go/tools/clientcmd"
+	"sigs.k8s.io/cluster-api/controllers/remote"
+	"sigs.k8s.io/cluster-api/util/kubeconfig"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-azure/azure"
+	"sigs.k8s.io/cluster-api-provider-azure/util/tele"
 )
+
+func getWorkloadClient(ctx context.Context, source string, c client.Client, cluster client.ObjectKey) (client.Client, error) {
+	ctx, _, done := tele.StartSpanWithLogger(ctx, "scope.getWorkloadClient")
+	defer done()
+
+	data, err := kubeconfig.FromSecret(ctx, c, cluster)
+	if err != nil {
+		return nil, fmt.Errorf("retrieve kubeconfig for cluster %s: %w", cluster, err)
+	}
+	config, err := clientcmd.RESTConfigFromKubeConfig(data)
+	if err != nil {
+		return nil, fmt.Errorf("parse kubeconfig for cluster %s: %w", cluster, err)
+	}
+	config.UserAgent = remote.DefaultClusterAPIUserAgent(source)
+	config.Timeout = 10 * time.Second
+	return client.New(config, client.Options{Scheme: c.Scheme()})
+}
 
 // AzureClients contains all the Azure clients used by the scopes.
 type AzureClients struct {

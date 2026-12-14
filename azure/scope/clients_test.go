@@ -23,9 +23,51 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/cluster-api/util/secret"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"sigs.k8s.io/cluster-api-provider-azure/azure"
 )
+
+func TestGetWorkloadClient(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	key := client.ObjectKey{Namespace: "test", Name: "workload"}
+	scheme := runtime.NewScheme()
+	g.Expect(corev1.AddToScheme(scheme)).To(Succeed())
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	_, err := getWorkloadClient(ctx, MachinePoolMachineScopeName, c, key)
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+	s := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: secret.Name(key.Name, secret.Kubeconfig), Namespace: key.Namespace},
+		Data:       map[string][]byte{secret.KubeconfigDataName: []byte("invalid")},
+	}
+	g.Expect(c.Create(ctx, s)).To(Succeed())
+	_, err = getWorkloadClient(ctx, MachinePoolMachineScopeName, c, key)
+	g.Expect(err).To(MatchError(ContainSubstring("parse kubeconfig for cluster test/workload")))
+
+	s.Data[secret.KubeconfigDataName] = []byte(`apiVersion: v1
+kind: Config
+clusters:
+- name: workload
+  cluster:
+    server: https://workload.example.com
+contexts:
+- name: workload
+  context:
+    cluster: workload
+current-context: workload`)
+	g.Expect(c.Update(ctx, s)).To(Succeed())
+	workload, err := getWorkloadClient(ctx, MachinePoolMachineScopeName, c, key)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(workload.Scheme()).To(BeIdenticalTo(c.Scheme()))
+}
 
 // validUSSecEnvFile is a sample Azure environment file for the USSec (IL6)
 // cloud. The endpoints use example.com placeholders rather than real IL6
