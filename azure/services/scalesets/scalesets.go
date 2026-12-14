@@ -240,9 +240,14 @@ func (s *Service) validateUltraDiskSupport(ctx context.Context, sku resourceskus
 		return nil
 	}
 
-	zones, err := s.resourceSKUCache.GetZones(ctx, spec.Location)
-	if err != nil {
-		return azure.WithTerminalError(errors.Wrapf(err, "failed to get the zones for location %s", spec.Location))
+	// Only validate the zones the scale set will be deployed to when they are specified.
+	zones := spec.FailureDomains
+	if len(zones) == 0 {
+		var err error
+		zones, err = s.resourceSKUCache.GetZones(ctx, spec.Location)
+		if err != nil {
+			return azure.WithTerminalError(errors.Wrapf(err, "failed to get the zones for location %s", spec.Location))
+		}
 	}
 
 	for _, zone := range zones {
