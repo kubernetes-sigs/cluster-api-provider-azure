@@ -28,6 +28,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/cluster-api/controllers/remote"
 	"sigs.k8s.io/cluster-api/util/kubeconfig"
@@ -46,17 +47,25 @@ func getWorkloadClient(ctx context.Context, source string, c client.Client, clus
 	if err != nil {
 		return nil, fmt.Errorf("retrieve kubeconfig for cluster %s: %w", cluster, err)
 	}
-	config, err := clientcmd.RESTConfigFromKubeConfig(data)
+	config, err := workloadRESTConfig(data, source)
 	if err != nil {
 		return nil, fmt.Errorf("parse kubeconfig for cluster %s: %w", cluster, err)
 	}
-	config.UserAgent = remote.DefaultClusterAPIUserAgent(source)
-	config.Timeout = 10 * time.Second
 	workload, err := client.New(config, client.Options{Scheme: c.Scheme()})
 	if err != nil {
 		return nil, fmt.Errorf("create workload client for cluster %s: %w", cluster, err)
 	}
 	return workload, nil
+}
+
+func workloadRESTConfig(data []byte, source string) (*rest.Config, error) {
+	config, err := clientcmd.RESTConfigFromKubeConfig(data)
+	if err != nil {
+		return nil, err
+	}
+	config.UserAgent = remote.DefaultClusterAPIUserAgent(source)
+	config.Timeout = 10 * time.Second
+	return config, nil
 }
 
 // AzureClients contains all the Azure clients used by the scopes.

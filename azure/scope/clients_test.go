@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	. "github.com/onsi/gomega"
@@ -29,12 +30,37 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/cluster-api/controllers/remote"
 	"sigs.k8s.io/cluster-api/util/secret"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"sigs.k8s.io/cluster-api-provider-azure/azure"
 )
+
+const workloadKubeconfig = `apiVersion: v1
+kind: Config
+clusters:
+- name: workload
+  cluster:
+    server: https://workload.example.com
+contexts:
+- name: workload
+  context:
+    cluster: workload
+current-context: workload`
+
+func TestWorkloadRESTConfig(t *testing.T) {
+	for _, source := range []string{MachinePoolMachineScopeName, managedControlPlaneScopeName} {
+		t.Run(source, func(t *testing.T) {
+			g := NewWithT(t)
+			config, err := workloadRESTConfig([]byte(workloadKubeconfig), source)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(config.UserAgent).To(Equal(remote.DefaultClusterAPIUserAgent(source)))
+			g.Expect(config.Timeout).To(Equal(10 * time.Second))
+		})
+	}
+}
 
 func TestGetWorkloadClient(t *testing.T) {
 	g := NewWithT(t)
@@ -54,17 +80,7 @@ func TestGetWorkloadClient(t *testing.T) {
 	_, err = getWorkloadClient(ctx, MachinePoolMachineScopeName, c, key)
 	g.Expect(err).To(MatchError(ContainSubstring("parse kubeconfig for cluster test/workload")))
 
-	s.Data[secret.KubeconfigDataName] = []byte(`apiVersion: v1
-kind: Config
-clusters:
-- name: workload
-  cluster:
-    server: https://workload.example.com
-contexts:
-- name: workload
-  context:
-    cluster: workload
-current-context: workload`)
+	s.Data[secret.KubeconfigDataName] = []byte(workloadKubeconfig)
 	g.Expect(c.Update(ctx, s)).To(Succeed())
 	workload, err := getWorkloadClient(ctx, MachinePoolMachineScopeName, c, key)
 	g.Expect(err).NotTo(HaveOccurred())
