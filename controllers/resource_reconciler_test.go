@@ -17,6 +17,8 @@ limitations under the License.
 package controllers
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	asoresourcesv1 "github.com/Azure/azure-service-operator/v2/api/resources/v1api20200601"
@@ -31,10 +33,12 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -303,7 +307,8 @@ func TestResourceReconcilerPause(t *testing.T) {
 	fakeClientBuilder := func() *fakeclient.ClientBuilder {
 		return fakeclient.NewClientBuilder().
 			WithScheme(s).
-			WithStatusSubresource(&infrav1.AzureASOManagedCluster{})
+			WithStatusSubresource(&infrav1.AzureASOManagedCluster{}).
+			WithReturnManagedFields()
 	}
 
 	t.Run("empty resources", func(t *testing.T) {
@@ -474,7 +479,186 @@ func TestResourceReconcilerPause(t *testing.T) {
 			asoannotations.ReconcilePolicy: string(asoannotations.ReconcilePolicySkip),
 		}))
 		g.Expect(metav1.IsControlledBy(paused, owner)).To(BeTrue())
+		g.Expect(managersOf(paused)).To(ContainElement(pauseFieldManager))
+		g.Expect(managersOf(paused)).NotTo(ContainElement(resourceFieldManager), "pausing must not apply with the resource field manager")
 	})
+
+	t.Run("pause skips a resource deleted before the apply", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+
+		owner := pausedTestOwner()
+		live := pausedTestResourceGroup(g, s, owner)
+		r := &ResourceReconciler{
+			Client: fakeClientBuilder().WithObjects(live).WithInterceptorFuncs(interceptor.Funcs{
+				Apply: func(ctx context.Context, c client.WithWatch, _ runtime.ApplyConfiguration, _ ...client.ApplyOption) error {
+					// The resource is deleted between Get and Apply, and the API server rejects the apply because of
+					// the UID precondition.
+					g.Expect(c.Delete(ctx, live.DeepCopy())).To(Succeed())
+					return apierrors.NewConflict(schema.GroupResource{Group: asoresourcesv1.GroupVersion.Group, Resource: "resourcegroups"}, live.Name, errors.New("uid mismatch"))
+				},
+			}).Build(),
+			resources: []*unstructured.Unstructured{rgJSON(g, s, &asoresourcesv1.ResourceGroup{ObjectMeta: metav1.ObjectMeta{Name: live.Name}})},
+			owner:     owner,
+		}
+
+		g.Expect(r.Pause(ctx)).To(Succeed())
+		err := r.Get(ctx, client.ObjectKeyFromObject(live), &asoresourcesv1.ResourceGroup{})
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "pause must not recreate a deleted resource")
+	})
+
+	t.Run("pause returns apply errors of an existing resource", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+
+		owner := pausedTestOwner()
+		live := pausedTestResourceGroup(g, s, owner)
+		r := &ResourceReconciler{
+			Client: fakeClientBuilder().WithObjects(live).WithInterceptorFuncs(interceptor.Funcs{
+				Apply: func(context.Context, client.WithWatch, runtime.ApplyConfiguration, ...client.ApplyOption) error {
+					return errors.New("apply failed")
+				},
+			}).Build(),
+			resources: []*unstructured.Unstructured{rgJSON(g, s, &asoresourcesv1.ResourceGroup{ObjectMeta: metav1.ObjectMeta{Name: live.Name}})},
+			owner:     owner,
+		}
+
+		g.Expect(r.Pause(ctx)).To(MatchError(ContainSubstring("apply failed")))
+	})
+}
+
+func TestPausePolicy(t *testing.T) {
+	g := NewGomegaWithT(t)
+
+	live := &metav1.PartialObjectMetadata{
+		TypeMeta:   rgTypeMeta,
+		ObjectMeta: metav1.ObjectMeta{Name: "rg", Namespace: "ns", UID: "live-uid", Labels: map[string]string{"l": "v"}},
+	}
+
+	paused := pausePolicy(live, true)
+	g.Expect(paused.GetUID()).To(Equal(k8stypes.UID("live-uid")), "the apply must carry the live UID as a precondition")
+	g.Expect(paused.GroupVersionKind()).To(Equal(asoresourcesv1.GroupVersion.WithKind("ResourceGroup")))
+	g.Expect(paused.GetName()).To(Equal("rg"))
+	g.Expect(paused.GetNamespace()).To(Equal("ns"))
+	g.Expect(paused.GetAnnotations()).To(Equal(map[string]string{asoannotations.ReconcilePolicy: string(asoannotations.ReconcilePolicySkip)}))
+	g.Expect(paused.Object).To(HaveLen(3), "only apiVersion, kind and metadata may be applied")
+	g.Expect(paused.Object).NotTo(HaveKey("spec"))
+	g.Expect(paused.GetLabels()).To(BeEmpty())
+	g.Expect(paused.GetOwnerReferences()).To(BeEmpty())
+
+	resumed := pausePolicy(live, false)
+	g.Expect(resumed.GetUID()).To(Equal(k8stypes.UID("live-uid")))
+	g.Expect(resumed.GetAnnotations()).To(BeEmpty())
+}
+
+func TestResourceReconcilerResume(t *testing.T) {
+	ctx := t.Context()
+
+	s := runtime.NewScheme()
+	g := NewGomegaWithT(t)
+	sb := runtime.NewSchemeBuilder(infrav1.AddToScheme, asoresourcesv1.AddToScheme)
+	g.Expect(sb.AddToScheme(s)).To(Succeed())
+
+	for _, deleting := range []bool{false, true} {
+		name := "reconcile removes the pause annotation"
+		if deleting {
+			name = "delete removes the pause annotation before deleting"
+		}
+		t.Run(name, func(t *testing.T) {
+			g := NewGomegaWithT(t)
+
+			owner := pausedTestOwner()
+			live := pausedTestResourceGroup(g, s, owner)
+			var applyManagers []string
+			deletedWhilePaused := false
+			c := fakeclient.NewClientBuilder().
+				WithScheme(s).
+				WithStatusSubresource(&infrav1.AzureASOManagedCluster{}).
+				WithReturnManagedFields().
+				WithObjects(live).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Apply: func(ctx context.Context, c client.WithWatch, obj runtime.ApplyConfiguration, opts ...client.ApplyOption) error {
+						applyManagers = append(applyManagers, (&client.ApplyOptions{}).ApplyOptions(opts).FieldManager)
+						return c.Apply(ctx, obj, opts...)
+					},
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						current := &asoresourcesv1.ResourceGroup{}
+						g.Expect(c.Get(ctx, client.ObjectKeyFromObject(obj), current)).To(Succeed())
+						deletedWhilePaused = current.Annotations[asoannotations.ReconcilePolicy] == string(asoannotations.ReconcilePolicySkip)
+						return c.Delete(ctx, obj, opts...)
+					},
+				}).
+				Build()
+			// Controllers build the desired resources for every reconciliation, and Pause mutates them.
+			desired := func() []*unstructured.Unstructured {
+				return []*unstructured.Unstructured{rgJSON(g, s, &asoresourcesv1.ResourceGroup{
+					ObjectMeta: metav1.ObjectMeta{Name: live.Name},
+					Spec:       asoresourcesv1.ResourceGroup_Spec{Location: ptr.To("westus")},
+				})}
+			}
+
+			r := &ResourceReconciler{Client: c, resources: desired(), owner: owner, watcher: &FakeWatcher{}}
+			g.Expect(r.Pause(ctx)).To(Succeed())
+			paused := &asoresourcesv1.ResourceGroup{}
+			g.Expect(c.Get(ctx, client.ObjectKeyFromObject(live), paused)).To(Succeed())
+			g.Expect(paused.Annotations).To(HaveKeyWithValue(asoannotations.ReconcilePolicy, string(asoannotations.ReconcilePolicySkip)))
+			g.Expect(isPausedByCAPZ(paused)).To(BeTrue())
+
+			applyManagers = nil
+			r = &ResourceReconciler{Client: c, resources: desired(), owner: owner, watcher: &FakeWatcher{}}
+			if deleting {
+				g.Expect(r.Delete(ctx)).To(Succeed())
+				g.Expect(applyManagers).To(Equal([]string{pauseFieldManager}))
+				g.Expect(deletedWhilePaused).To(BeFalse(), "the skip policy must be removed before the resource is deleted")
+				return
+			}
+			g.Expect(r.Reconcile(ctx)).To(Succeed())
+			g.Expect(applyManagers).To(Equal([]string{pauseFieldManager, resourceFieldManager}))
+			resumed := &asoresourcesv1.ResourceGroup{}
+			g.Expect(c.Get(ctx, client.ObjectKeyFromObject(live), resumed)).To(Succeed())
+			g.Expect(resumed.Annotations).NotTo(HaveKey(asoannotations.ReconcilePolicy))
+			g.Expect(isPausedByCAPZ(resumed)).To(BeFalse())
+
+			// A paused resource is resumed only once.
+			applyManagers = nil
+			r = &ResourceReconciler{Client: c, resources: desired(), owner: owner, watcher: &FakeWatcher{}}
+			g.Expect(r.Reconcile(ctx)).To(Succeed())
+			g.Expect(applyManagers).To(Equal([]string{resourceFieldManager}))
+		})
+	}
+}
+
+// pausedTestOwner returns an owner that has already recorded the ResourceGroup kind.
+func pausedTestOwner() *infrav1.AzureASOManagedCluster {
+	return &infrav1.AzureASOManagedCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			UID:       "owner-uid",
+			Annotations: map[string]string{
+				ownedKindsAnnotation: getOwnedKindsValue([]schema.GroupVersionKind{asoresourcesv1.GroupVersion.WithKind("ResourceGroup")}),
+			},
+		},
+	}
+}
+
+// pausedTestResourceGroup returns a live ResourceGroup controlled by owner.
+func pausedTestResourceGroup(g *GomegaWithT, s *runtime.Scheme, owner client.Object) *asoresourcesv1.ResourceGroup {
+	return &asoresourcesv1.ResourceGroup{
+		TypeMeta: rgTypeMeta,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "rg",
+			Namespace:       owner.GetNamespace(),
+			UID:             "rg-uid",
+			OwnerReferences: controlledBy(g, s, owner),
+		},
+		Spec: asoresourcesv1.ResourceGroup_Spec{Location: ptr.To("westus")},
+	}
+}
+
+func managersOf(obj metav1.Object) []string {
+	var managers []string
+	for _, mf := range obj.GetManagedFields() {
+		managers = append(managers, mf.Manager)
+	}
+	return managers
 }
 
 func TestResourceReconcilerDelete(t *testing.T) {

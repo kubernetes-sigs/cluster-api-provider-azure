@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -30,7 +31,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -48,6 +48,13 @@ import (
 const (
 	ownedKindsAnnotation = "sigs.k8s.io/cluster-api-provider-azure-owned-aso-kinds"
 	ownedKindsSep        = ";"
+
+	// resourceFieldManager is the field manager CAPZ applies the desired ASO resources with.
+	resourceFieldManager = "capz-manager"
+	// pauseFieldManager is the field manager CAPZ applies only the ASO skip reconcile policy with while the owner is
+	// paused. Keeping it separate from resourceFieldManager leaves the ownership of the resources' other fields
+	// unchanged, and lets the next reconciliation remove the annotation by clearing this field manager.
+	pauseFieldManager = "capz-manager-pause"
 )
 
 // ResourceReconciler reconciles a set of arbitrary ASO resources.
@@ -98,8 +105,9 @@ func (r *ResourceReconciler) Delete(ctx context.Context) error {
 	return r.reconcile(ctx)
 }
 
-// Pause pauses reconciliation of the specified resources. Only resources that already exist and are controlled by the
-// owner are updated: pausing never creates a resource.
+// Pause pauses reconciliation of the specified resources by applying the ASO skip reconcile policy with
+// pauseFieldManager. Only resources that already exist and are controlled by the owner are updated: pausing never
+// creates a resource, and doesn't change the spec or any other field of the resource.
 func (r *ResourceReconciler) Pause(ctx context.Context) error {
 	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.ResourceReconciler.Pause")
 	defer done()
@@ -118,7 +126,7 @@ func (r *ResourceReconciler) Pause(ctx context.Context) error {
 		gvk := spec.GroupVersionKind()
 		log := log.WithValues("resource", klog.KObj(spec), "resourceVersion", gvk.GroupVersion(), "resourceKind", gvk.Kind)
 
-		existing := &unstructured.Unstructured{}
+		existing := &metav1.PartialObjectMetadata{}
 		existing.SetGroupVersionKind(gvk)
 		err := r.Get(ctx, client.ObjectKeyFromObject(spec), existing)
 		if apierrors.IsNotFound(err) {
@@ -134,37 +142,65 @@ func (r *ResourceReconciler) Pause(ctx context.Context) error {
 		}
 
 		log.V(4).Info("pausing resource")
-		err = r.Apply(ctx, client.ApplyConfigurationFromUnstructured(pausedResource(existing)), client.FieldOwner("capz-manager"))
-		if client.IgnoreNotFound(err) != nil {
-			return fmt.Errorf("failed to patch resource: %w", err)
+		if err := r.applyPausePolicy(ctx, existing, true); err != nil {
+			return fmt.Errorf("failed to pause resource: %w", err)
 		}
 	}
 
 	return nil
 }
 
-// pausedResource returns the apply configuration that pauses a live resource: its current spec, labels, annotations
-// and owner references, plus the ASO skip reconcile policy. Applying the live values rather than the desired ones
-// keeps spec changes made while paused from reaching the resource, and including everything this field manager
-// previously applied keeps server-side apply from removing those fields. The next normal reconciliation applies the
-// desired object, which drops the skip annotation again.
-func pausedResource(live *unstructured.Unstructured) *unstructured.Unstructured {
-	paused := &unstructured.Unstructured{Object: map[string]interface{}{}}
-	if spec, ok := live.Object["spec"]; ok {
-		paused.Object["spec"] = runtime.DeepCopyJSONValue(spec)
+// applyPausePolicy applies, with pauseFieldManager, the ASO skip reconcile policy to the live resource when pause is
+// true, or nothing when it's false, which removes the annotation this field manager applied before. The apply
+// carries the live UID as a precondition, so it never creates a resource that was deleted in the meantime, nor
+// changes one that was recreated: those are skipped.
+func (r *ResourceReconciler) applyPausePolicy(ctx context.Context, live *metav1.PartialObjectMetadata, pause bool) error {
+	err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(pausePolicy(live, pause)), client.FieldOwner(pauseFieldManager))
+	if err == nil {
+		return nil
 	}
-	paused.SetGroupVersionKind(live.GroupVersionKind())
-	paused.SetName(live.GetName())
-	paused.SetNamespace(live.GetNamespace())
-	paused.SetLabels(live.GetLabels())
-	paused.SetOwnerReferences(live.GetOwnerReferences())
-	anns := live.GetAnnotations()
-	if anns == nil {
-		anns = map[string]string{}
+	current := &metav1.PartialObjectMetadata{}
+	current.SetGroupVersionKind(live.GroupVersionKind())
+	getErr := r.Get(ctx, client.ObjectKeyFromObject(live), current)
+	if apierrors.IsNotFound(getErr) || (getErr == nil && current.GetUID() != live.GetUID()) {
+		return nil
 	}
-	anns[asoannotations.ReconcilePolicy] = string(asoannotations.ReconcilePolicySkip)
-	paused.SetAnnotations(anns)
-	return paused
+	return err
+}
+
+// pausePolicy returns the apply configuration of pauseFieldManager for the live resource: its identity, its UID as a
+// precondition, and the ASO skip reconcile policy when pause is true.
+func pausePolicy(live *metav1.PartialObjectMetadata, pause bool) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(live.GroupVersionKind())
+	u.SetName(live.GetName())
+	u.SetNamespace(live.GetNamespace())
+	u.SetUID(live.GetUID())
+	if pause {
+		u.SetAnnotations(map[string]string{asoannotations.ReconcilePolicy: string(asoannotations.ReconcilePolicySkip)})
+	}
+	return u
+}
+
+// isPausedByCAPZ reports whether pauseFieldManager owns the ASO reconcile policy annotation of the resource.
+func isPausedByCAPZ(obj metav1.Object) bool {
+	for _, mf := range obj.GetManagedFields() {
+		if mf.Manager != pauseFieldManager || mf.Operation != metav1.ManagedFieldsOperationApply || mf.FieldsV1 == nil {
+			continue
+		}
+		var fields struct {
+			Metadata struct {
+				Annotations map[string]interface{} `json:"f:annotations"`
+			} `json:"f:metadata"`
+		}
+		if err := json.Unmarshal(mf.FieldsV1.GetRawBytes(), &fields); err != nil {
+			continue
+		}
+		if _, ok := fields.Metadata.Annotations["f:"+asoannotations.ReconcilePolicy]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *ResourceReconciler) reconcile(ctx context.Context) error {
@@ -182,6 +218,18 @@ func (r *ResourceReconciler) reconcile(ctx context.Context) error {
 	ownedObjs, err := r.ownedObjs(ctx, ownedKinds)
 	if err != nil {
 		return fmt.Errorf("failed to get owned objects: %w", err)
+	}
+
+	// Resume the resources a previous Pause skipped before applying or deleting them. This also covers deletion, so
+	// ASO deletes the Azure resources of a cluster that was unpaused and deleted without a reconciliation in between.
+	for _, obj := range ownedObjs {
+		if !isPausedByCAPZ(obj) {
+			continue
+		}
+		log.V(4).Info("resuming resource", "resource", klog.KObj(obj), "resourceKind", obj.Kind)
+		if err := r.applyPausePolicy(ctx, obj, false); err != nil {
+			return fmt.Errorf("failed to resume %s %s/%s: %w", obj.GroupVersionKind(), obj.Namespace, obj.Name, err)
+		}
 	}
 
 	unrecordedTypeResources, recordedTypeResources, toBeDeletedResources := partitionResources(ownedKinds, r.resources, ownedObjs)
@@ -212,7 +260,7 @@ func (r *ResourceReconciler) reconcile(ctx context.Context) error {
 
 		gvk := spec.GroupVersionKind()
 		log.V(4).Info("applying resource", "resource", klog.KObj(spec), "resourceVersion", gvk.GroupVersion(), "resourceKind", gvk.Kind)
-		err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(spec), client.FieldOwner("capz-manager"), client.ForceOwnership)
+		err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(spec), client.FieldOwner(resourceFieldManager), client.ForceOwnership)
 		if err != nil {
 			return fmt.Errorf("failed to apply resource: %w", err)
 		}
@@ -313,6 +361,8 @@ func (r *ResourceReconciler) ownedObjs(ctx context.Context, ownedTypes sets.Set[
 		for _, obj := range objs.Items {
 			controller := metav1.GetControllerOfNoCopy(&obj)
 			if controller != nil && controller.UID == r.owner.GetUID() {
+				// The items of a metadata list don't necessarily carry their type.
+				obj.SetGroupVersionKind(schema.FromAPIVersionAndKind(typeMeta.APIVersion, typeMeta.Kind))
 				ownedObjs = append(ownedObjs, &obj)
 			}
 		}

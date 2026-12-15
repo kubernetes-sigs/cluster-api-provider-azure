@@ -119,6 +119,8 @@ func newAROTestClient(g *WithT, objs ...client.Object) client.Client {
 		WithScheme(aroTestScheme(g)).
 		WithObjects(objs...).
 		WithStatusSubresource(&infrav2.AROCluster{}, &cplane.AROControlPlane{}).
+		// Like the API server, so the resource reconciler sees which field manager paused a resource.
+		WithReturnManagedFields().
 		Build()
 }
 
