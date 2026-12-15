@@ -100,11 +100,16 @@ spec:
     - <cluster-namespace>
 ```
 
-If needed, convert the PEM file to PKCS12 and set a password:
+The Secret holds the certificate and its private key under the `certificate` key, and, for a password-protected PKCS#12 file, the password under the `password` key. CAPZ and Azure Service Operator (ASO) both read these keys.
+
+To use a PKCS#12 (`.pfx`) file with a password, convert the PEM file as follows:
 
 ```bash
-openssl pkcs12 -export -in fileWithCertAndPrivateKey.pem -out ad-sp-cert.pfx -passout pass:<password>
+openssl pkcs12 -export -in fileWithCertAndPrivateKey.pem -out ad-sp-cert.pfx -passout pass:<password> \
+  -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1
 ```
+
+The `-certpbe`, `-keypbe` and `-macalg` options are required with OpenSSL 3 and later, whose default PKCS#12 encryption the Azure SDK cannot read.
 
 Create a k8s secret with the certificate and password:
 
@@ -125,7 +130,45 @@ data:
   password: PASSWORD
 ```
 
-Alternatively, the path to a certificate can be specified instead of the k8s secret:
+To use the PEM file directly instead, store it without a password: `--from-file=certificate=fileWithCertAndPrivateKey.pem`. The private key in the PEM file must not be encrypted.
+
+#### Reading the certificate from a file (`certPath`)
+
+Referencing a Secret with `clientSecret`, as shown above, is the recommended way to provide the certificate.
+
+Alternatively, `certPath` can point to a certificate file on the CAPZ controller manager's filesystem. Because anyone who can create or edit an `AzureClusterIdentity` controls `certPath`, CAPZ only reads it from directories that the operator explicitly allows with the `--identity-cert-path-allowed-dirs` controller manager flag. This flag is unset by default, which disables `certPath`:
+
+- With the flag unset, the webhook rejects new identities that set `certPath`, and the controllers refuse to read `certPath` from existing identities.
+- `--identity-cert-path-allowed-dirs` takes absolute directory paths without `..`. No listed directory may be inside another one; to allow a directory tree, list only its top directory.
+- `certPath` must be an absolute path inside one of the allowed directories, and must not contain `..`.
+- Symlinks under an allowed directory must be relative, and must stay inside that directory at every hop, as in a Kubernetes Secret volume. A `certPath` that goes through an absolute symlink, even one pointing to a file inside the directory, or through a symlink that leaves the directory, is rejected as not allowed, whether or not the link's target exists.
+- The file must be a regular file of at most 1 MiB, holding the certificate and an unencrypted private key in PEM format, because `certPath` has no password setting.
+- An existing identity whose stored `certPath` is not allowed can still be updated (the webhook returns a warning), so that it can be switched to `clientSecret` or moved into an allowed directory.
+- When the ASO credential controller finds a `certPath` that is not allowed, it records a `CertPathNotAllowed` warning event and deletes the CAPZ-owned `<cluster-name>-aso-secret` Secret, because that Secret may hold a file copied from that path by an earlier CAPZ version. The Secret is created again once the identity is fixed. While the `Cluster` or its infrastructure object is paused, the event is still recorded but the deletion waits until it is unpaused.
+- When an allowed `certPath` cannot be read, for example because the file does not exist yet, the controllers return an error and retry, and the existing ASO Secret is kept.
+
+To use `certPath`, mount the certificate into the controller manager from a source you control, and allow only that directory. For example, patch the `capz-controller-manager` Deployment:
+
+```yaml
+spec:
+  template:
+    spec:
+      containers:
+      - name: manager
+        args:
+        # ...keep the existing args...
+        - --identity-cert-path-allowed-dirs=/etc/capz/identity-certs
+        volumeMounts:
+        - name: identity-certs
+          mountPath: /etc/capz/identity-certs
+          readOnly: true
+      volumes:
+      - name: identity-certs
+        secret:
+          secretName: <secret-with-the-certificate>
+```
+
+Then refer to the file in the `AzureClusterIdentity`:
 
 ```yaml
 apiVersion: infrastructure.cluster.x-k8s.io/v1beta1
@@ -137,11 +180,46 @@ spec:
   type: ServicePrincipalCertificate
   tenantID: <azure-tenant-id>
   clientID: <client-id-of-SP-identity>
-  certPath: <path-to-the-cert>
+  certPath: /etc/capz/identity-certs/<file-name>
   allowedNamespaces:
     list:
     - <cluster-namespace>
 ```
+
+<aside class="note warning">
+
+<h1> Warning </h1>
+
+Only allow directories that contain certificates meant for `AzureClusterIdentity` objects. Never allow a directory that holds other credentials, such as `/var/run/secrets`, because every user who can write an `AzureClusterIdentity` can make CAPZ use any file in an allowed directory and copy it into a Secret in the cluster's namespace.
+
+</aside>
+
+#### Upgrading identities that use `certPath`
+
+CAPZ versions with `--identity-cert-path-allowed-dirs` refuse `certPath` as soon as the controller starts, unless the flag allows it, and the controller will delete the CAPZ-owned ASO Secret of each cluster that uses such an identity. To avoid this, before upgrading, make one of the following changes:
+
+**Move the certificate into a Secret (recommended).** Do this before upgrading:
+
+1. Create a Secret holding the certificate and its unencrypted private key, in PEM format, under both the `certificate` and `clientSecret` keys:
+
+   ```bash
+   kubectl create secret generic "${AZURE_CLUSTER_IDENTITY_SECRET_NAME}" \
+     --from-file=certificate=fileWithCertAndPrivateKey.pem \
+     --from-file=clientSecret=fileWithCertAndPrivateKey.pem
+   ```
+
+   Older CAPZ versions authenticate with the `clientSecret` key but copy the `certificate` key into the ASO Secret, so both are needed until the upgrade is done. Don't switch to a password-protected PKCS#12 file yet: older versions ignore the `password` key when CAPZ itself authenticates.
+2. Reference the Secret and remove `certPath` in the same update. `certPath` takes precedence over `clientSecret` while it is set.
+
+   ```bash
+   kubectl patch azureclusteridentity <identity-name> -n <identity-namespace> --type=merge \
+     -p '{"spec":{"certPath":null,"clientSecret":{"name":"<secret-name>","namespace":"<secret-namespace>"}}}'
+   ```
+
+3. Check that the clusters using the identity still reconcile, then upgrade CAPZ.
+4. Optionally, remove the `clientSecret` key from the Secret after the upgrade. You must remove it before switching to a password-protected PKCS#12 file, because CAPZ uses a non-empty `clientSecret` key in preference to `certificate` and `password`.
+
+**Keep using `certPath`.** Mount the certificate into a directory that holds only `AzureClusterIdentity` certificates, as shown above, and make `certPath` point into it. Add `--identity-cert-path-allowed-dirs` in the same rollout that updates the controller manager image: older versions don't recognize the flag and exit at startup. Tools that replace the Deployment from the release manifests on upgrade, such as `clusterctl upgrade`, drop a manual patch; until it is applied again, the controllers refuse `certPath` and delete the ASO Secret, which is created again once the patch is back. To avoid that gap, move the certificate into a Secret instead.
 
 ## User-Assigned Managed Identity
 

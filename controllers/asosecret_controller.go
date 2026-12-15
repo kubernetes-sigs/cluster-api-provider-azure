@@ -19,7 +19,6 @@ package controllers
 import (
 	"context"
 	"fmt"
-	"os"
 
 	asoconfig "github.com/Azure/azure-service-operator/v2/pkg/common/config"
 	"github.com/pkg/errors"
@@ -27,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	kerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -176,7 +176,7 @@ func (asos *ASOSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			CredentialCache: asos.CredentialCache,
 		})
 		if err != nil {
-			return reconcile.Result{}, errors.Wrap(err, "failed to create scope")
+			return reconcile.Result{}, asos.handleCertPathNotAllowed(ctx, asoSecretOwner, cluster, errors.Wrap(err, "failed to create scope"))
 		}
 
 		azureClient = clusterScope.AzureClients
@@ -203,7 +203,7 @@ func (asos *ASOSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			CredentialCache: asos.CredentialCache,
 		})
 		if err != nil {
-			return reconcile.Result{}, errors.Wrap(err, "failed to create scope")
+			return reconcile.Result{}, asos.handleCertPathNotAllowed(ctx, asoSecretOwner, cluster, errors.Wrap(err, "failed to create scope"))
 		}
 
 		azureClient = clusterScope.AzureClients
@@ -229,39 +229,11 @@ func (asos *ASOSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// Construct the ASO secret for this Cluster
 	newASOSecret, err := asos.createSecretFromClusterIdentity(ctx, clusterIdentity, cluster, azureClient)
 	if err != nil {
-		return reconcile.Result{}, err
+		return reconcile.Result{}, asos.handleCertPathNotAllowed(ctx, asoSecretOwner, cluster, err)
 	}
-	gvk := asoSecretOwner.GetObjectKind().GroupVersionKind()
-	owner := metav1.OwnerReference{
-		APIVersion: gvk.GroupVersion().String(),
-		Kind:       gvk.Kind,
-		Name:       asoSecretOwner.GetName(),
-		UID:        asoSecretOwner.GetUID(),
-		Controller: ptr.To(true),
-	}
+	owner := asoSecretOwnerRef(asoSecretOwner)
 	if newASOSecret == nil {
-		existing := &corev1.Secret{}
-		key := client.ObjectKey{
-			Name:      aso.GetASOSecretName(cluster.GetName()),
-			Namespace: cluster.GetNamespace(),
-		}
-		if err := asos.Get(ctx, key, existing); err != nil {
-			if apierrors.IsNotFound(err) {
-				return ctrl.Result{}, nil
-			}
-			return reconcile.Result{}, errors.Wrap(err, "failed to get unused ASO secret")
-		}
-		// A user-managed Secret can collide with the deterministic name or carry
-		// the ownership label. Require both the CAPZ label and the current owner's
-		// controller reference before deleting it.
-		if existing.Labels[cluster.GetName()] != string(infrav1.ResourceLifecycleOwned) || !hasASOSecretOwner(existing, owner) {
-			log.Info("skipping delete of ASO secret that is not owned by CAPZ", "secret", key)
-			return ctrl.Result{}, nil
-		}
-		if err := asos.Delete(ctx, existing); err != nil && !apierrors.IsNotFound(err) {
-			return reconcile.Result{}, errors.Wrap(err, "failed to delete unused ASO secret")
-		}
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, asos.deleteOwnedASOSecret(ctx, cluster, owner)
 	}
 
 	newASOSecret.OwnerReferences = []metav1.OwnerReference{owner}
@@ -272,6 +244,70 @@ func (asos *ASOSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	return ctrl.Result{}, nil
+}
+
+func asoSecretOwnerRef(asoSecretOwner client.Object) metav1.OwnerReference {
+	gvk := asoSecretOwner.GetObjectKind().GroupVersionKind()
+	return metav1.OwnerReference{
+		APIVersion: gvk.GroupVersion().String(),
+		Kind:       gvk.Kind,
+		Name:       asoSecretOwner.GetName(),
+		UID:        asoSecretOwner.GetUID(),
+		Controller: ptr.To(true),
+	}
+}
+
+// deleteOwnedASOSecret deletes the cluster's ASO secret if CAPZ owns it.
+func (asos *ASOSecretReconciler) deleteOwnedASOSecret(ctx context.Context, cluster *clusterv1.Cluster, owner metav1.OwnerReference) error {
+	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.ASOSecret.deleteOwnedASOSecret")
+	defer done()
+
+	existing := &corev1.Secret{}
+	key := client.ObjectKey{
+		Name:      aso.GetASOSecretName(cluster.GetName()),
+		Namespace: cluster.GetNamespace(),
+	}
+	if err := asos.Get(ctx, key, existing); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return errors.Wrap(err, "failed to get unused ASO secret")
+	}
+	// A user-managed Secret can collide with the deterministic name or carry
+	// the ownership label. Require both the CAPZ label and the current owner's
+	// controller reference before deleting it.
+	if existing.Labels[cluster.GetName()] != string(infrav1.ResourceLifecycleOwned) || !hasASOSecretOwner(existing, owner) {
+		log.Info("skipping delete of ASO secret that is not owned by CAPZ", "secret", key)
+		return nil
+	}
+	// Delete exactly the object checked above. If the Secret was replaced or
+	// handed over to a user in between, the preconditions fail and the next
+	// reconcile checks ownership again.
+	if err := asos.Delete(ctx, existing, client.Preconditions{
+		UID:             ptr.To(existing.UID),
+		ResourceVersion: ptr.To(existing.ResourceVersion),
+	}); err != nil && !apierrors.IsNotFound(err) {
+		return errors.Wrap(err, "failed to delete unused ASO secret")
+	}
+	return nil
+}
+
+// handleCertPathNotAllowed returns err unchanged. When err says the identity's
+// spec.certPath is outside the allowed directories, it first deletes the
+// CAPZ-owned ASO secret, which may hold file contents copied from that path
+// before the restriction existed, so ASO stops using them.
+func (asos *ASOSecretReconciler) handleCertPathNotAllowed(ctx context.Context, asoSecretOwner client.Object, cluster *clusterv1.Cluster, err error) error {
+	if !errors.Is(err, azure.ErrCertPathNotAllowed) {
+		return err
+	}
+	asos.Recorder.Event(asoSecretOwner, corev1.EventTypeWarning, "CertPathNotAllowed", err.Error())
+	if annotations.IsPaused(cluster, asoSecretOwner) {
+		return err
+	}
+	if delErr := asos.deleteOwnedASOSecret(ctx, cluster, asoSecretOwnerRef(asoSecretOwner)); delErr != nil {
+		return kerrors.NewAggregate([]error{err, delErr})
+	}
+	return err
 }
 
 func hasASOSecretOwner(secret *corev1.Secret, expected metav1.OwnerReference) bool {
@@ -340,7 +376,10 @@ func (asos *ASOSecretReconciler) createSecretFromClusterIdentity(ctx context.Con
 	}
 
 	if identity.Spec.CertPath != "" {
-		certsContent, err := os.ReadFile(identity.Spec.CertPath)
+		// spec.certPath comes from the AzureClusterIdentity. Read it only inside
+		// operator-allowed directories so the file cannot be copied into this
+		// tenant-readable Secret otherwise.
+		certsContent, err := azure.ReadIdentityCertFile(identity.Spec.CertPath)
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to read certificate file")
 		}
@@ -363,8 +402,14 @@ func (asos *ASOSecretReconciler) createSecretFromClusterIdentity(ctx context.Con
 		case infrav1.ServicePrincipal, infrav1.ManualServicePrincipal:
 			newASOSecret.Data[asoconfig.AzureClientSecret] = identitySecret.Data[scope.AzureSecretKey]
 		case infrav1.ServicePrincipalCertificate:
-			newASOSecret.Data[asoconfig.AzureClientCertificate] = identitySecret.Data["certificate"]
-			newASOSecret.Data[asoconfig.AzureClientCertificatePassword] = identitySecret.Data["password"]
+			// Read the same keys as the CAPZ credential, so either Secret layout
+			// works for both.
+			cert, password := scope.ClientCertificateFromSecret(identitySecret)
+			if password == nil {
+				password = []byte{}
+			}
+			newASOSecret.Data[asoconfig.AzureClientCertificate] = cert
+			newASOSecret.Data[asoconfig.AzureClientCertificatePassword] = password
 		}
 	}
 	return newASOSecret, nil

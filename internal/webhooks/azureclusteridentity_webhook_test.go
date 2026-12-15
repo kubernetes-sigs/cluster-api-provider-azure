@@ -30,8 +30,10 @@ import (
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
+	"sigs.k8s.io/cluster-api-provider-azure/azure"
 )
 
 const fakeClientID = "fake-client-id"
@@ -375,6 +377,131 @@ func TestAzureClusterIdentity_ValidateUpdate(t *testing.T) {
 				g.Expect(err).To(HaveOccurred())
 			} else {
 				g.Expect(err).NotTo(HaveOccurred())
+			}
+		})
+	}
+}
+
+func TestAzureClusterIdentity_ValidateCertPath(t *testing.T) {
+	const allowedDir = "/etc/capz/certs"
+	certIdentity := func(certPath string) *infrav1.AzureClusterIdentity {
+		return &infrav1.AzureClusterIdentity{
+			Spec: infrav1.AzureClusterIdentitySpec{
+				Type:     infrav1.ServicePrincipalCertificate,
+				ClientID: fakeClientID,
+				TenantID: fakeTenantID,
+				CertPath: certPath,
+			},
+		}
+	}
+
+	tests := []struct {
+		name        string
+		allowedDirs []string
+		old         *infrav1.AzureClusterIdentity
+		new         *infrav1.AzureClusterIdentity
+		wantErr     string
+		wantWarning string
+	}{
+		{
+			name:        "create without certPath",
+			allowedDirs: nil,
+			new:         certIdentity(""),
+		},
+		{
+			name:    "create with certPath while certPath is disabled",
+			new:     certIdentity("/var/run/secrets/kubernetes.io/serviceaccount/token"),
+			wantErr: "reading certificates from the manager filesystem is disabled",
+		},
+		{
+			name:        "create with certPath inside an allowed dir",
+			allowedDirs: []string{allowedDir},
+			new:         certIdentity(allowedDir + "/sp/tls.pem"),
+		},
+		{
+			name:        "create with certPath outside the allowed dirs",
+			allowedDirs: []string{allowedDir},
+			new:         certIdentity("/var/run/secrets/kubernetes.io/serviceaccount/token"),
+			wantErr:     "is not inside a directory allowed by --identity-cert-path-allowed-dirs",
+		},
+		{
+			name:        "create with certPath traversing out of an allowed dir",
+			allowedDirs: []string{allowedDir},
+			new:         certIdentity(allowedDir + "/../../../var/run/secrets/kubernetes.io/serviceaccount/token"),
+			wantErr:     `must not contain ".."`,
+		},
+		{
+			name:        "create with dot-dot that stays inside an allowed dir",
+			allowedDirs: []string{allowedDir},
+			new:         certIdentity(allowedDir + "/sp/../tls.pem"),
+			wantErr:     `must not contain ".."`,
+		},
+		{
+			name:        "update keeping a stored dot-dot certPath only warns",
+			allowedDirs: []string{allowedDir},
+			old:         certIdentity(allowedDir + "/sp/../tls.pem"),
+			new:         certIdentity(allowedDir + "/sp/../tls.pem"),
+			wantWarning: "the controller will not read this file",
+		},
+		{
+			name:        "create with relative certPath",
+			allowedDirs: []string{allowedDir},
+			new:         certIdentity("tls.pem"),
+			wantErr:     "must be an absolute path",
+		},
+		{
+			name:    "create with certPath on another identity type",
+			new:     &infrav1.AzureClusterIdentity{Spec: infrav1.AzureClusterIdentitySpec{Type: infrav1.ServicePrincipal, ClientID: fakeClientID, TenantID: fakeTenantID, CertPath: "/etc/passwd"}},
+			wantErr: "reading certificates from the manager filesystem is disabled",
+		},
+		{
+			name:    "update changing certPath to a disallowed path",
+			old:     certIdentity(""),
+			new:     certIdentity("/var/run/secrets/kubernetes.io/serviceaccount/token"),
+			wantErr: "reading certificates from the manager filesystem is disabled",
+		},
+		{
+			name:        "update keeping a stored disallowed certPath only warns",
+			old:         certIdentity("/var/run/secrets/kubernetes.io/serviceaccount/token"),
+			new:         certIdentity("/var/run/secrets/kubernetes.io/serviceaccount/token"),
+			wantWarning: "the controller will not read this file",
+		},
+		{
+			name: "update removing a stored disallowed certPath",
+			old:  certIdentity("/var/run/secrets/kubernetes.io/serviceaccount/token"),
+			new:  certIdentity(""),
+		},
+		{
+			name:        "update moving certPath into an allowed dir",
+			allowedDirs: []string{allowedDir},
+			old:         certIdentity("/var/run/secrets/kubernetes.io/serviceaccount/token"),
+			new:         certIdentity(allowedDir + "/tls.pem"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			g.Expect(azure.SetIdentityCertPathAllowedDirs(tc.allowedDirs)).To(Succeed())
+			t.Cleanup(func() { _ = azure.SetIdentityCertPathAllowedDirs(nil) })
+
+			var warnings admission.Warnings
+			var err error
+			if tc.old == nil {
+				warnings, err = (&AzureClusterIdentityWebhook{}).ValidateCreate(t.Context(), tc.new)
+			} else {
+				warnings, err = (&AzureClusterIdentityWebhook{}).ValidateUpdate(t.Context(), tc.old, tc.new)
+			}
+			if tc.wantErr != "" {
+				g.Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
+				g.Expect(apierrors.IsInvalid(err)).To(BeTrue())
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+			if tc.wantWarning != "" {
+				g.Expect(warnings).To(ContainElement(ContainSubstring(tc.wantWarning)))
+			} else {
+				g.Expect(warnings).To(BeEmpty())
 			}
 		})
 	}

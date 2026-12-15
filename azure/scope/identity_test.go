@@ -27,6 +27,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	. "github.com/onsi/gomega"
+	"github.com/pkg/errors"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
+	"sigs.k8s.io/cluster-api-provider-azure/azure"
 	"sigs.k8s.io/cluster-api-provider-azure/azure/mock_azure"
 )
 
@@ -218,7 +220,17 @@ func TestHasClientSecret(t *testing.T) {
 }
 
 func TestGetTokenCredential(t *testing.T) {
-	testCertPath := "../../test/setup/certificate"
+	// spec.certPath is only read inside an operator-allowed directory.
+	certDir := t.TempDir()
+	testCertPath := filepath.Join(certDir, "certificate")
+	certContent, err := os.ReadFile("../../test/setup/certificate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(testCertPath, certContent, 0o600); err != nil { //nolint:gosec // path is under t.TempDir()
+		t.Fatal(err)
+	}
+	setTestIdentityCertDirs(t, certDir)
 
 	tests := []struct {
 		name                         string
@@ -406,6 +418,109 @@ func TestGetTokenCredential(t *testing.T) {
 			},
 		},
 		{
+			name: "service principal certificate with certificate and password keys",
+			cluster: &infrav1.AzureCluster{
+				Spec: infrav1.AzureClusterSpec{
+					AzureClusterClassSpec: infrav1.AzureClusterClassSpec{
+						IdentityRef: &corev1.ObjectReference{
+							Kind: infrav1.AzureClusterIdentityKind,
+						},
+					},
+				},
+			},
+			identity: &infrav1.AzureClusterIdentity{
+				Spec: infrav1.AzureClusterIdentitySpec{
+					Type:     infrav1.ServicePrincipalCertificate,
+					TenantID: fakeTenantID,
+					ClientID: fakeClientID,
+					ClientSecret: corev1.SecretReference{
+						Name: "test-identity-secret",
+					},
+				},
+			},
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-identity-secret",
+				},
+				Data: map[string][]byte{
+					"certificate": []byte("fooCertificate"),
+					"password":    []byte("fooPassword"),
+				},
+			},
+			cacheExpect: func(cache *mock_azure.MockCredentialCache) {
+				cache.EXPECT().GetOrStoreClientCert(fakeTenantID, fakeClientID, []byte("fooCertificate"), []byte("fooPassword"), gomock.Any())
+			},
+		},
+		{
+			name: "service principal certificate with certificate key and no password",
+			cluster: &infrav1.AzureCluster{
+				Spec: infrav1.AzureClusterSpec{
+					AzureClusterClassSpec: infrav1.AzureClusterClassSpec{
+						IdentityRef: &corev1.ObjectReference{
+							Kind: infrav1.AzureClusterIdentityKind,
+						},
+					},
+				},
+			},
+			identity: &infrav1.AzureClusterIdentity{
+				Spec: infrav1.AzureClusterIdentitySpec{
+					Type:     infrav1.ServicePrincipalCertificate,
+					TenantID: fakeTenantID,
+					ClientID: fakeClientID,
+					ClientSecret: corev1.SecretReference{
+						Name: "test-identity-secret",
+					},
+				},
+			},
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-identity-secret",
+				},
+				Data: map[string][]byte{
+					"certificate": []byte("fooCertificate"),
+					"password":    []byte(""),
+				},
+			},
+			cacheExpect: func(cache *mock_azure.MockCredentialCache) {
+				cache.EXPECT().GetOrStoreClientCert(fakeTenantID, fakeClientID, []byte("fooCertificate"), gomock.Nil(), gomock.Any())
+			},
+		},
+		{
+			name: "service principal certificate keeps preferring the clientSecret key",
+			cluster: &infrav1.AzureCluster{
+				Spec: infrav1.AzureClusterSpec{
+					AzureClusterClassSpec: infrav1.AzureClusterClassSpec{
+						IdentityRef: &corev1.ObjectReference{
+							Kind: infrav1.AzureClusterIdentityKind,
+						},
+					},
+				},
+			},
+			identity: &infrav1.AzureClusterIdentity{
+				Spec: infrav1.AzureClusterIdentitySpec{
+					Type:     infrav1.ServicePrincipalCertificate,
+					TenantID: fakeTenantID,
+					ClientID: fakeClientID,
+					ClientSecret: corev1.SecretReference{
+						Name: "test-identity-secret",
+					},
+				},
+			},
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-identity-secret",
+				},
+				Data: map[string][]byte{
+					"clientSecret": []byte("fooSecret"),
+					"certificate":  []byte("fooCertificate"),
+					"password":     []byte("fooPassword"),
+				},
+			},
+			cacheExpect: func(cache *mock_azure.MockCredentialCache) {
+				cache.EXPECT().GetOrStoreClientCert(fakeTenantID, fakeClientID, []byte("fooSecret"), gomock.Nil(), gomock.Any())
+			},
+		},
+		{
 			name: "service principal certificate with certificate filepath",
 			cluster: &infrav1.AzureCluster{
 				Spec: infrav1.AzureClusterSpec{
@@ -425,11 +540,7 @@ func TestGetTokenCredential(t *testing.T) {
 				},
 			},
 			cacheExpect: func(cache *mock_azure.MockCredentialCache) {
-				expectedCert, err := os.ReadFile(testCertPath)
-				if err != nil {
-					panic(err)
-				}
-				cache.EXPECT().GetOrStoreClientCert(fakeTenantID, fakeClientID, expectedCert, gomock.Nil(), gomock.Any())
+				cache.EXPECT().GetOrStoreClientCert(fakeTenantID, fakeClientID, certContent, gomock.Nil(), gomock.Any())
 			},
 		},
 		{
@@ -594,6 +705,71 @@ func TestGetTokenCredential(t *testing.T) {
 			g.Expect(err).NotTo(HaveOccurred())
 			_, err = provider.GetTokenCredential(t.Context(), "", tt.ActiveDirectoryAuthorityHost, "", tt.cluster.Spec.SubscriptionID)
 			g.Expect(err).NotTo(HaveOccurred())
+		})
+	}
+}
+
+// setTestIdentityCertDirs sets the process-wide certPath allowlist for one
+// test. Tests that call it must not run in parallel with each other.
+func setTestIdentityCertDirs(t *testing.T, dirs ...string) {
+	t.Helper()
+	if err := azure.SetIdentityCertPathAllowedDirs(dirs); err != nil {
+		t.Fatalf("SetIdentityCertPathAllowedDirs(%v): %v", dirs, err)
+	}
+	t.Cleanup(func() { _ = azure.SetIdentityCertPathAllowedDirs(nil) })
+}
+
+// TestGetTokenCredentialCertPathNotAllowed covers AzureClusterIdentity objects
+// stored without admission (built directly in the fake client): a certPath
+// outside the allowed directories must fail before the file is read.
+func TestGetTokenCredentialCertPathNotAllowed(t *testing.T) {
+	const secretContent = "manager-readable-secret-content"
+	outsideDir := t.TempDir()
+	outsidePath := filepath.Join(outsideDir, "token")
+	if err := os.WriteFile(outsidePath, []byte(secretContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	allowedDir := t.TempDir()
+
+	tests := []struct {
+		name        string
+		allowedDirs []string
+		certPath    string
+	}{
+		{name: "certPath disabled by default", certPath: outsidePath},
+		{name: "certPath outside the allowed dir", allowedDirs: []string{allowedDir}, certPath: outsidePath},
+		{name: "certPath traversing out of the allowed dir", allowedDirs: []string{allowedDir}, certPath: allowedDir + "/../" + filepath.Base(outsideDir) + "/token"},
+		{name: "relative certPath", allowedDirs: []string{allowedDir}, certPath: "token"},
+	}
+
+	scheme := runtime.NewScheme()
+	_ = infrav1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			setTestIdentityCertDirs(t, tt.allowedDirs...)
+
+			identity := &infrav1.AzureClusterIdentity{
+				ObjectMeta: metav1.ObjectMeta{Name: "cert-identity", Namespace: "default"},
+				Spec: infrav1.AzureClusterIdentitySpec{
+					Type:     infrav1.ServicePrincipalCertificate,
+					TenantID: fakeTenantID,
+					ClientID: fakeClientID,
+					CertPath: tt.certPath,
+				},
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(identity).Build()
+
+			// No cache calls are expected: the credential must not be built from the file.
+			cache := mock_azure.NewMockCredentialCache(gomock.NewController(t))
+
+			provider, err := NewAzureCredentialsProvider(t.Context(), cache, fakeClient, &corev1.ObjectReference{Name: identity.Name, Namespace: identity.Namespace}, "default")
+			g.Expect(err).NotTo(HaveOccurred())
+			cred, err := provider.GetTokenCredential(t.Context(), "", "", "", "")
+			g.Expect(cred).To(BeNil())
+			g.Expect(errors.Is(err, azure.ErrCertPathNotAllowed)).To(BeTrue(), "got %v", err)
+			g.Expect(err.Error()).NotTo(ContainSubstring(secretContent))
 		})
 	}
 }

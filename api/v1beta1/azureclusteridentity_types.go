@@ -61,6 +61,10 @@ type AzureClusterIdentitySpec struct {
 	// +optional
 	ClientSecret corev1.SecretReference `json:"clientSecret,omitempty"`
 	// CertPath is the path where certificates exist. When set, it takes precedence over ClientSecret for types that use certs like ServicePrincipalCertificate.
+	// The path must be absolute, must not contain "..", and must be inside an explicitly allowed directory
+	// via the --identity-cert-path-allowed-dirs controller manager flag. Symlinks under that directory
+	// must be relative and their targets must resolve within the allowed directory. Reading certificates from the
+	// controller manager filesystem is disabled by default: reference a Secret with ClientSecret instead.
 	// +optional
 	CertPath string `json:"certPath,omitempty"`
 	// UserAssignedIdentityCredentialsPath is the path where an existing JSON file exists containing the JSON format of
