@@ -191,6 +191,9 @@ EOF
       sleep 5
     done
 
+    # CAPZ creates role assignments only for AzureMachines and AzureMachinePools with a
+    # SystemAssigned identity. The CI templates use UserAssigned identities, so by default this
+    # identity gets no role that can write role assignments.
     # Jobs that install ASO's authorization.azure.com CRDs through
     # ADDITIONAL_ASO_CRDS apply ASO RoleAssignment resources as this identity.
     # Format: https://learn.microsoft.com/azure/role-based-access-control/delegate-role-assignments-examples#example-constrain-roles-and-principal-types
