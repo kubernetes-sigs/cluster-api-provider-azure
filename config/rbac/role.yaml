@@ -170,9 +170,27 @@ rules:
   resources:
   - arocontrolplanes
   verbs:
+  - create
+  - delete
   - get
   - list
+  - patch
+  - update
   - watch
+- apiGroups:
+  - controlplane.cluster.x-k8s.io
+  resources:
+  - arocontrolplanes/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - controlplane.cluster.x-k8s.io
+  resources:
+  - arocontrolplanes/status
+  verbs:
+  - get
+  - patch
+  - update
 - apiGroups:
   - infrastructure.cluster.x-k8s.io
   resources:
@@ -227,6 +245,7 @@ rules:
 - apiGroups:
   - infrastructure.cluster.x-k8s.io
   resources:
+  - aromachinepools
   - azuremachinetemplates
   verbs:
   - get
@@ -332,6 +351,30 @@ rules:
   - privatelinkservices/status
   - virtualnetworks/status
   - virtualnetworkssubnets/status
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - redhatopenshift.azure.com
+  resources:
+  - hcpopenshiftclusters
+  - hcpopenshiftclustersexternalauths
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - redhatopenshift.azure.com
+  resources:
+  - hcpopenshiftclusters/status
+  - hcpopenshiftclustersexternalauths/status
+  - hcpopenshiftclustersnodepools
+  - hcpopenshiftclustersnodepools/status
   verbs:
   - get
   - list
