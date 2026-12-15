@@ -20,7 +20,9 @@ import (
 	"testing"
 
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
@@ -419,6 +421,114 @@ func TestAzureClusterIdentity_ValidateCredentialsPath(t *testing.T) {
 			}
 			if tc.wantWarning != "" {
 				g.Expect(warnings).To(ContainElement(ContainSubstring(tc.wantWarning)))
+			} else {
+				g.Expect(warnings).To(BeEmpty())
+			}
+		})
+	}
+}
+
+func TestAzureClusterIdentity_ValidateCreateClientSecretNamespace(t *testing.T) {
+	tests := []struct {
+		name            string
+		identityType    infrav1.IdentityType
+		secretNamespace string
+		wantErr         bool
+	}{
+		{name: "service principal with secret in the identity namespace", identityType: infrav1.ServicePrincipal, secretNamespace: "tenant-a"},
+		{name: "service principal with empty secret namespace", identityType: infrav1.ServicePrincipal},
+		{name: "service principal with secret in another namespace", identityType: infrav1.ServicePrincipal, secretNamespace: "capz-system", wantErr: true},
+		{name: "manual service principal with secret in another namespace", identityType: infrav1.ManualServicePrincipal, secretNamespace: "capz-system", wantErr: true},
+		{name: "service principal certificate with secret in another namespace", identityType: infrav1.ServicePrincipalCertificate, secretNamespace: "capz-system", wantErr: true},
+		{name: "workload identity with a stray secret in another namespace", identityType: infrav1.WorkloadIdentity, secretNamespace: "capz-system", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			identity := &infrav1.AzureClusterIdentity{
+				ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: "tenant-a"},
+				Spec: infrav1.AzureClusterIdentitySpec{
+					Type:         tc.identityType,
+					ClientID:     fakeClientID,
+					TenantID:     fakeTenantID,
+					ClientSecret: corev1.SecretReference{Name: "secret", Namespace: tc.secretNamespace},
+				},
+			}
+			_, err := (&AzureClusterIdentityWebhook{}).ValidateCreate(t.Context(), identity)
+			if tc.wantErr {
+				g.Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got %v", err)
+				g.Expect(err.Error()).To(ContainSubstring("spec.clientSecret.namespace"))
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+		})
+	}
+}
+
+func TestAzureClusterIdentity_ValidateUpdateClientSecretNamespace(t *testing.T) {
+	identity := func(secretName, secretNamespace string) *infrav1.AzureClusterIdentity {
+		return &infrav1.AzureClusterIdentity{
+			ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: "tenant-a"},
+			Spec: infrav1.AzureClusterIdentitySpec{
+				Type:         infrav1.ServicePrincipal,
+				ClientID:     fakeClientID,
+				TenantID:     fakeTenantID,
+				ClientSecret: corev1.SecretReference{Name: secretName, Namespace: secretNamespace},
+			},
+		}
+	}
+	tests := []struct {
+		name        string
+		old         *infrav1.AzureClusterIdentity
+		updated     *infrav1.AzureClusterIdentity
+		wantErr     bool
+		wantWarning bool
+	}{
+		{
+			name:    "moving the secret reference to another namespace is rejected",
+			old:     identity("secret", "tenant-a"),
+			updated: identity("secret", "capz-system"),
+			wantErr: true,
+		},
+		{
+			name:    "changing the secret name of a stored cross-namespace reference is rejected",
+			old:     identity("secret", "capz-system"),
+			updated: identity("other-secret", "capz-system"),
+			wantErr: true,
+		},
+		{
+			name: "metadata-only update of a stored cross-namespace reference is allowed with a warning",
+			old:  identity("secret", "capz-system"),
+			updated: func() *infrav1.AzureClusterIdentity {
+				i := identity("secret", "capz-system")
+				i.Finalizers = []string{"azurecluster.infrastructure.cluster.x-k8s.io/abc"}
+				return i
+			}(),
+			wantWarning: true,
+		},
+		{
+			name:    "fixing a stored cross-namespace reference is allowed",
+			old:     identity("secret", "capz-system"),
+			updated: identity("secret", "tenant-a"),
+		},
+		{
+			name:    "clearing the namespace of a stored cross-namespace reference is allowed",
+			old:     identity("secret", "capz-system"),
+			updated: identity("secret", ""),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			warnings, err := (&AzureClusterIdentityWebhook{}).ValidateUpdate(t.Context(), tc.old, tc.updated)
+			if tc.wantErr {
+				g.Expect(apierrors.IsInvalid(err)).To(BeTrue(), "expected Invalid error, got %v", err)
+				g.Expect(err.Error()).To(ContainSubstring("spec.clientSecret.namespace"))
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			if tc.wantWarning {
+				g.Expect(warnings).To(ContainElement(ContainSubstring("spec.clientSecret.namespace")))
 			} else {
 				g.Expect(warnings).To(BeEmpty())
 			}

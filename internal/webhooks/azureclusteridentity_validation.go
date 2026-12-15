@@ -68,3 +68,20 @@ func validateAzureClusterIdentity(old, c *infrav1.AzureClusterIdentity) (admissi
 	}
 	return warnings, apierrors.NewInvalid(infrav1.GroupVersion.WithKind(infrav1.AzureClusterIdentityKind).GroupKind(), c.Name, allErrs)
 }
+
+// validateClientSecretNamespace rejects a spec.clientSecret reference to a
+// Secret outside the identity's own namespace. The controllers enforce the
+// same rule before every Secret read, so objects stored before this check
+// existed cannot use such a reference either.
+func validateClientSecretNamespace(old, c *infrav1.AzureClusterIdentity) (admission.Warnings, *field.Error) {
+	if infrav1.IsClientSecretNamespaceAllowed(c.Spec.ClientSecret.Namespace, c.Namespace) {
+		return nil, nil
+	}
+	if old != nil && old.Spec.ClientSecret == c.Spec.ClientSecret {
+		return admission.Warnings{fmt.Sprintf(
+			"spec.clientSecret.namespace %q does not match the AzureClusterIdentity namespace %q; CAPZ will not read this Secret until the reference is fixed",
+			c.Spec.ClientSecret.Namespace, c.Namespace)}, nil
+	}
+	return nil, field.Invalid(field.NewPath("spec", "clientSecret", "namespace"), c.Spec.ClientSecret.Namespace,
+		fmt.Sprintf("must be empty or match the AzureClusterIdentity namespace %q; cross-namespace Secret references are not allowed", c.Namespace))
+}
