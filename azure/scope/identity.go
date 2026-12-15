@@ -328,12 +328,18 @@ func (p *AzureCredentialsProvider) GetClientSecret(ctx context.Context) (string,
 }
 
 // getIdentitySecret fetches the Secret referenced by spec.clientSecret.
-// Every read of that Secret goes through here.
+// Every read of that Secret goes through here, so the namespace check below
+// covers all identity types that use it.
 func (p *AzureCredentialsProvider) getIdentitySecret(ctx context.Context) (*corev1.Secret, error) {
-	secretRef := p.Identity.Spec.ClientSecret
+	// Authorize the reference before reading the Secret: it must be in the
+	// identity's own namespace.
+	namespace, err := p.Identity.ClientSecretNamespace()
+	if err != nil {
+		return nil, err
+	}
 	key := types.NamespacedName{
-		Namespace: secretRef.Namespace,
-		Name:      secretRef.Name,
+		Namespace: namespace,
+		Name:      p.Identity.Spec.ClientSecret.Name,
 	}
 	secret := &corev1.Secret{}
 
