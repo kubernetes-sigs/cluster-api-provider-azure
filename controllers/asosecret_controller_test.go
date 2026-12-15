@@ -682,6 +682,85 @@ func TestASOSecretReconcile(t *testing.T) {
 				}
 			}),
 		},
+		"should not copy a client Secret from another namespace for AzureCluster": {
+			clusterName: defaultAzureCluster.Name,
+			objects: []runtime.Object{
+				getASOAzureCluster(func(c *infrav1.AzureCluster) {
+					c.Spec.IdentityRef = &corev1.ObjectReference{
+						Name:      "my-azure-cluster-identity",
+						Namespace: "default",
+					}
+				}),
+				getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
+					identity.Spec.Type = defaultClusterIdentityType
+					identity.Spec.ClientSecret = corev1.SecretReference{
+						Name:      "fooSecret",
+						Namespace: "capz-system",
+					}
+				}),
+				getASOAzureClusterIdentitySecret(func(s *corev1.Secret) {
+					s.Namespace = "capz-system"
+					s.Data = map[string][]byte{"clientSecret": []byte("protected")}
+				}),
+				defaultCluster,
+			},
+			err: "spec.clientSecret.namespace must be empty or match",
+		},
+		"should not copy a client Secret from another namespace for AzureManagedControlPlane": {
+			clusterName: defaultAzureManagedControlPlane.Name,
+			objects: []runtime.Object{
+				getASOAzureManagedControlPlane(func(c *infrav1.AzureManagedControlPlane) {
+					c.Spec.IdentityRef = &corev1.ObjectReference{
+						Name:      "my-azure-cluster-identity",
+						Namespace: "default",
+					}
+				}),
+				getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
+					identity.Spec.Type = infrav1.ServicePrincipalCertificate
+					identity.Spec.ClientSecret = corev1.SecretReference{
+						Name:      "fooSecret",
+						Namespace: "capz-system",
+					}
+				}),
+				getASOAzureClusterIdentitySecret(func(s *corev1.Secret) {
+					s.Namespace = "capz-system"
+					s.Data = map[string][]byte{
+						"clientSecret": []byte("protected"),
+						"certificate":  []byte("protected-cert"),
+						"password":     []byte("protected-password"),
+					}
+				}),
+				defaultCluster,
+			},
+			err: "spec.clientSecret.namespace must be empty or match",
+		},
+		"should reconcile normally for AzureCluster with a client Secret reference without a namespace": {
+			clusterName: defaultAzureCluster.Name,
+			objects: []runtime.Object{
+				getASOAzureCluster(func(c *infrav1.AzureCluster) {
+					c.Spec.IdentityRef = &corev1.ObjectReference{
+						Name:      "my-azure-cluster-identity",
+						Namespace: "default",
+					}
+				}),
+				getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
+					identity.Spec.Type = infrav1.ManualServicePrincipal
+					identity.Spec.ClientSecret = corev1.SecretReference{
+						Name: "fooSecret",
+					}
+				}),
+				getASOAzureClusterIdentitySecret(),
+				defaultCluster,
+			},
+			asoSecret: getASOSecret(defaultAzureCluster, func(s *corev1.Secret) {
+				s.Data = map[string][]byte{
+					"AZURE_SUBSCRIPTION_ID": []byte("123"),
+					"AZURE_TENANT_ID":       []byte("fooTenant"),
+					"AZURE_CLIENT_ID":       []byte("fooClient"),
+					"AZURE_CLIENT_SECRET":   []byte("fooSecret"),
+				}
+			}),
+		},
 		"should reconcile normally for AzureCluster with an IdentityRef of type UserAssignedIdentityCredential and no clientSecret": {
 			clusterName: defaultAzureCluster.Name,
 			objects: []runtime.Object{
@@ -1479,4 +1558,149 @@ func withChanges(secret *corev1.Secret, changes ...func(*corev1.Secret)) *corev1
 		change(secret)
 	}
 	return secret
+}
+
+// TestCreateSecretFromClusterIdentityClientSecretNamespace calls the ASO secret
+// builder directly, without the cluster scope's own check. It verifies that a
+// client Secret outside the identity namespace is never read or copied, and
+// that a Secret in the identity namespace still is.
+func TestCreateSecretFromClusterIdentityClientSecretNamespace(t *testing.T) {
+	const (
+		protectedNamespace = "capz-system"
+		secretName         = "identity-secret"
+	)
+	scheme := runtime.NewScheme()
+	_ = clusterv1.AddToScheme(scheme)
+	_ = infrav1.AddToScheme(scheme)
+	_ = clientgoscheme.AddToScheme(scheme)
+
+	// The ASO secret builder only copies a certificate that parses with its private key.
+	certPEM, err := os.ReadFile("../test/setup/certificate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secretData := map[string][]byte{
+		"clientSecret": []byte("secret-value"),
+		"certificate":  certPEM,
+	}
+	identityTypes := []struct {
+		identityType infrav1.IdentityType
+		wantData     map[string][]byte
+	}{
+		{
+			identityType: infrav1.ServicePrincipal,
+			wantData:     map[string][]byte{"AZURE_CLIENT_SECRET": []byte("secret-value")},
+		},
+		{
+			identityType: infrav1.ManualServicePrincipal,
+			wantData:     map[string][]byte{"AZURE_CLIENT_SECRET": []byte("secret-value")},
+		},
+		{
+			identityType: infrav1.ServicePrincipalCertificate,
+			wantData: map[string][]byte{
+				"AZURE_CLIENT_CERTIFICATE":          certPEM,
+				"AZURE_CLIENT_CERTIFICATE_PASSWORD": {},
+			},
+		},
+	}
+	refs := []struct {
+		name            string
+		secretNamespace string
+		wantErr         bool
+	}{
+		{name: "same namespace", secretNamespace: "default"},
+		{name: "empty namespace defaults to identity namespace", secretNamespace: ""},
+		{name: "protected namespace", secretNamespace: protectedNamespace, wantErr: true},
+	}
+
+	for _, tt := range identityTypes {
+		for _, ref := range refs {
+			t.Run(string(tt.identityType)+"/"+ref.name, func(t *testing.T) {
+				g := NewWithT(t)
+				identity := getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
+					identity.Spec.Type = tt.identityType
+					identity.Spec.ClientSecret = corev1.SecretReference{Name: secretName, Namespace: ref.secretNamespace}
+				})
+				ownSecret := &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: "default"},
+					Data:       secretData,
+				}
+				protectedSecret := &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: protectedNamespace},
+					Data: map[string][]byte{
+						"clientSecret": []byte("protected"),
+						"certificate":  []byte("protected"),
+						"password":     []byte("protected"),
+					},
+				}
+				var secretReads []client.ObjectKey
+				c := fake.NewClientBuilder().
+					WithScheme(scheme).
+					WithObjects(identity, ownSecret, protectedSecret).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							if _, ok := obj.(*corev1.Secret); ok {
+								secretReads = append(secretReads, key)
+							}
+							return c.Get(ctx, key, obj, opts...)
+						},
+					}).
+					Build()
+				reconciler := &ASOSecretReconciler{Client: c}
+
+				got, err := reconciler.createSecretFromClusterIdentity(t.Context(),
+					&corev1.ObjectReference{Name: identity.Name, Namespace: identity.Namespace},
+					getASOCluster(), "fooSubscription")
+				if ref.wantErr {
+					g.Expect(err).To(MatchError(ContainSubstring("spec.clientSecret.namespace must be empty or match")))
+					g.Expect(got).To(BeNil())
+					g.Expect(secretReads).To(BeEmpty())
+					return
+				}
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(secretReads).To(ConsistOf(client.ObjectKey{Namespace: "default", Name: secretName}))
+				for k, v := range tt.wantData {
+					g.Expect(got.Data).To(HaveKeyWithValue(k, v))
+				}
+			})
+		}
+	}
+}
+
+// TestCreateSecretFromClusterIdentityDefaultsToIdentityNamespace covers a
+// cluster that uses an identity from another namespace with the Secret
+// reference namespace omitted. The ASO Secret must get the credentials from
+// the identity's namespace, not the cluster's.
+func TestCreateSecretFromClusterIdentityDefaultsToIdentityNamespace(t *testing.T) {
+	g := NewWithT(t)
+	const identityNamespace = "identity-ns"
+	scheme := runtime.NewScheme()
+	_ = clusterv1.AddToScheme(scheme)
+	_ = infrav1.AddToScheme(scheme)
+	_ = clientgoscheme.AddToScheme(scheme)
+
+	cluster := getASOCluster() // in the "default" namespace
+	identity := getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
+		identity.Namespace = identityNamespace
+		identity.Spec.Type = infrav1.ServicePrincipal
+		identity.Spec.ClientSecret = corev1.SecretReference{Name: "fooSecret"}
+		identity.Spec.AllowedNamespaces = &infrav1.AllowedNamespaces{NamespaceList: []string{cluster.Namespace}}
+	})
+	identitySecret := getASOAzureClusterIdentitySecret(func(s *corev1.Secret) {
+		s.Namespace = identityNamespace
+		s.Data = map[string][]byte{"clientSecret": []byte("identity-ns-secret")}
+	})
+	// A same-named Secret in the cluster namespace must not be used.
+	clusterSecret := getASOAzureClusterIdentitySecret(func(s *corev1.Secret) {
+		s.Data = map[string][]byte{"clientSecret": []byte("cluster-ns-secret")}
+	})
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(identity, identitySecret, clusterSecret).Build()
+	reconciler := &ASOSecretReconciler{Client: c}
+
+	got, err := reconciler.createSecretFromClusterIdentity(t.Context(),
+		&corev1.ObjectReference{Name: identity.Name, Namespace: identityNamespace},
+		cluster, "fooSubscription")
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(got.Namespace).To(Equal(cluster.Namespace))
+	g.Expect(got.Data).To(HaveKeyWithValue("AZURE_CLIENT_SECRET", []byte("identity-ns-secret")))
 }

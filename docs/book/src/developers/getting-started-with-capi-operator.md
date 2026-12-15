@@ -66,10 +66,12 @@ An Azure Service Principal is needed for deploying Azure resources. The below in
     clientID: <clientID>
     clientSecret:
       name: <client-secret-name>
-      namespace: <client-secret-namespace>
+      namespace: default # must match the AzureClusterIdentity namespace
     tenantID: <tenantID>
     type: ServicePrincipal
   ```
+
+  The client Secret must be in the same namespace as the `AzureClusterIdentity`. See [Client Secret namespace](../topics/identities.md#client-secret-namespace).
 
 <aside class="note warning">
 
