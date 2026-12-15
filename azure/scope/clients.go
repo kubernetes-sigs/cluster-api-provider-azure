@@ -52,7 +52,11 @@ func getWorkloadClient(ctx context.Context, source string, c client.Client, clus
 	}
 	config.UserAgent = remote.DefaultClusterAPIUserAgent(source)
 	config.Timeout = 10 * time.Second
-	return client.New(config, client.Options{Scheme: c.Scheme()})
+	workload, err := client.New(config, client.Options{Scheme: c.Scheme()})
+	if err != nil {
+		return nil, fmt.Errorf("create workload client for cluster %s: %w", cluster, err)
+	}
+	return workload, nil
 }
 
 // AzureClients contains all the Azure clients used by the scopes.

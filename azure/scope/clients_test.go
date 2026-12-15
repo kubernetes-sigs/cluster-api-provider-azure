@@ -17,6 +17,8 @@ limitations under the License.
 package scope
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -67,6 +69,14 @@ current-context: workload`)
 	workload, err := getWorkloadClient(ctx, MachinePoolMachineScopeName, c, key)
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(workload.Scheme()).To(BeIdenticalTo(c.Scheme()))
+
+	// Malformed CA data parses as kubeconfig but fails when client.New sets up TLS.
+	s.Data[secret.KubeconfigDataName] = bytes.Replace(s.Data[secret.KubeconfigDataName],
+		[]byte("    server:"), []byte("    certificate-authority-data: YmFk\n    server:"), 1)
+	g.Expect(c.Update(ctx, s)).To(Succeed())
+	_, err = getWorkloadClient(ctx, MachinePoolMachineScopeName, c, key)
+	g.Expect(err).To(MatchError(ContainSubstring("create workload client for cluster test/workload:")))
+	g.Expect(errors.Unwrap(err)).To(HaveOccurred())
 }
 
 // validUSSecEnvFile is a sample Azure environment file for the USSec (IL6)
