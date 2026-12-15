@@ -33,7 +33,9 @@
 # The operator's feature gates come from scripts/kuberay-compat-values/v<major.minor>.yaml, which
 # copies the gates upstream CI enables for that release, or from the chart's defaults if there's no
 # file for the version. Set KUBERAY_COMPAT_FEATURE_GATES to a comma-separated list of Name or
-# Name=true|false to replace the whole feature gate list for one run.
+# Name=true|false to replace the whole feature gate list for one run. On Kubernetes 1.34,
+# SidecarSubmitterRestart is forced off with a warning if enabled directly or via AllAlpha,
+# even if KUBERAY_COMPAT_FEATURE_GATES enables it, because KubeRay requires 1.35+ for that gate.
 
 set -o errexit
 set -o nounset
@@ -59,7 +61,8 @@ OPERATOR_NAMESPACE="default"
 # (e.g. nodeEventForwarder) from its .buildkite/values-kuberay-operator-override.yaml.
 # Versions without a checked-in file (e.g. a new release or RC) install with the chart's default
 # gates, so gate-dependent tests may fail; set KUBERAY_COMPAT_FEATURE_GATES to the full gate list
-# for those jobs.
+# for those jobs. On Kubernetes 1.34, the gate list is rewritten with SidecarSubmitterRestart off
+# (see below); other gates and settings are unchanged.
 VALUES_FILE="${REPO_ROOT}/scripts/kuberay-compat-values/v$(cut -d. -f1,2 <<<"${KUBERAY_VERSION}").yaml"
 
 # Helm replaces lists from later values files, so this replaces the whole featureGates list from
@@ -132,7 +135,7 @@ if [[ -n "${SUITES}" ]]; then
   done
 fi
 
-make --directory="${REPO_ROOT}" kubectl helm gotestsum
+make --directory="${REPO_ROOT}" kubectl helm gotestsum yq
 export PATH="${REPO_ROOT}/hack/tools/bin:${PATH}"
 
 WORK_DIR="$(mktemp -d)"
@@ -177,7 +180,33 @@ cleanup_test_namespaces() {
 }
 
 echo "KubeRay ${KUBERAY_VERSION}, Ray image ${RAY_IMAGE:-<upstream default>}, suites: $(printf '%s\n' "${selected[@]}" | cut -d'|' -f1 | paste -sd, -)"
-kubectl version
+KUBERNETES_VERSION=$(kubectl version -o yaml)
+printf '%s\n' "${KUBERNETES_VERSION}"
+KUBERNETES_MINOR=$(yq -er '.serverVersion.minor | tostring | select(test("^[0-9]+\\+?$"))' <<<"${KUBERNETES_VERSION}")
+
+# KubeRay exits at startup if SidecarSubmitterRestart is enabled on Kubernetes older than 1.35.
+# This suite doesn't test below 1.34, so only 1.34 (minor "34" or "34+") needs the override.
+# Helm replaces lists, so rewrite the whole effective featureGates list with only that gate off.
+if [[ "${KUBERNETES_MINOR}" =~ ^34\+?$ ]]; then
+  gate_list="${GATE_VALUES}"
+  if [[ -z "${gate_list}" && -f "${VALUES_FILE}" ]]; then
+    gate_list=$(yq '{"featureGates": (.featureGates // [])}' "${VALUES_FILE}")
+  fi
+  if [[ -z "${gate_list}" ]]; then
+    gate_list="featureGates: []"
+  fi
+  has_sidecar_gate=$(yq '.featureGates | any_c(.name == "SidecarSubmitterRestart")' <<<"${gate_list}")
+  sidecar_enabled=$(yq '.featureGates | any_c(.name == "SidecarSubmitterRestart" and .enabled == true)' <<<"${gate_list}")
+  all_alpha_enabled=$(yq '.featureGates | any_c(.name == "AllAlpha" and .enabled == true)' <<<"${gate_list}")
+  if [[ "${sidecar_enabled}" == true || ( "${has_sidecar_gate}" == false && "${all_alpha_enabled}" == true ) ]]; then
+    echo "Warning: disabling SidecarSubmitterRestart; KubeRay requires Kubernetes 1.35+ for it"
+    if [[ "${has_sidecar_gate}" == true ]]; then
+      GATE_VALUES=$(yq '(.featureGates[] | select(.name == "SidecarSubmitterRestart") | .enabled) = false' <<<"${gate_list}")
+    else
+      GATE_VALUES=$(yq '.featureGates += [{"name": "SidecarSubmitterRestart", "enabled": false}]' <<<"${gate_list}")
+    fi
+  fi
+fi
 
 git clone --quiet --depth 1 --branch "v${KUBERAY_VERSION}" "${KUBERAY_REPO}" "${WORK_DIR}/kuberay"
 SRC="${WORK_DIR}/kuberay/ray-operator"
