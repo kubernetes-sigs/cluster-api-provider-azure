@@ -311,6 +311,10 @@ create_aks_cluster() {
     echo "skipping contributor role assignment for user-provided managed identity (assuming it already has necessary permissions)"
   else
     echo "assigning contributor role to managed identity over the $AZURE_SUBSCRIPTION_ID subscription"
+    # Contributor is the only role this identity needs: CAPZ's flavors create workload cluster
+    # resources but no role assignments, so it is deliberately not granted any role that can
+    # write role assignments. Jobs that apply ASO RoleAssignment resources use a kind management
+    # cluster, where kind-with-registry.sh grants a narrowly conditioned role for that.
     # Note: Even though --assignee-principal-type ServicePrincipal is specified, this does not mean that the role assignment is for a secret of type service principal.
     # Creating a role assignment for a managed identity using other assignee-principal-type from (Group, User, ForeignGroup) will lead to RBAC error.
     # To avoid RBAC error, we need to assign the role to the managed identity using the --assignee-principal-type ServicePrincipal.
