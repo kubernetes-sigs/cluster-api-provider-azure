@@ -94,6 +94,8 @@ fi
 # USER_IDENTITY - Name to use when creating a new user-assigned identity
 #    Required if not bringing your own identity via $AZURE_CLIENT_ID_USER_ASSIGNED_IDENTITY
 # AZURE_IDENTITY_ID_FILEPATH - A local filepath to store the newly created user-assigned identity if not bringing your own
+# ADDITIONAL_ASO_CRDS - Extra ASO CRD patterns to install. If it includes authorization.azure.com CRDs, the newly
+#    created user-assigned identity may also create role assignments, limited to the roles in ASSIGNABLE_ROLE_IDS
 function checkAZWIENVPreReqsAndCreateFiles() {
   if [[ -z "${SERVICE_ACCOUNT_SIGNING_PUB_FILEPATH}" || -z "${SERVICE_ACCOUNT_SIGNING_KEY_FILEPATH}" ]]; then
     export SERVICE_ACCOUNT_SIGNING_PUB_FILEPATH="${REPO_ROOT}/capz-wi-sa.pub"
@@ -176,15 +178,36 @@ EOF
     AZURE_IDENTITY_ID_PRINCIPAL_ID=$(az identity show -n "${USER_IDENTITY}" -g "${AZWI_RESOURCE_GROUP}" --query principalId -o tsv)
 
     echo "${AZURE_IDENTITY_ID}" > "${AZURE_IDENTITY_ID_FILEPATH}"
+    # This identity is used by the CAPZ controller and ASO in the management cluster, and by
+    # cloud-provider-azure and the Azure CSI drivers on workload cluster VMs:
+    #   - Contributor: create and manage the resource groups, networking, compute and storage
+    #     resources of the workload clusters under test.
+    #   - Storage Blob Data Reader: read Kubernetes and cloud-provider-azure build artifacts
+    #     that CI jobs publish to blob storage.
     until az role assignment create --assignee-object-id "${AZURE_IDENTITY_ID_PRINCIPAL_ID}" --role "Contributor" --scope "/subscriptions/${AZURE_SUBSCRIPTION_ID}" --assignee-principal-type ServicePrincipal; do
-      sleep 5
-    done
-    until az role assignment create --assignee-object-id "${AZURE_IDENTITY_ID_PRINCIPAL_ID}" --role "Role Based Access Control Administrator" --scope "/subscriptions/${AZURE_SUBSCRIPTION_ID}" --assignee-principal-type ServicePrincipal; do
       sleep 5
     done
     until az role assignment create --assignee-object-id "${AZURE_IDENTITY_ID_PRINCIPAL_ID}" --role "Storage Blob Data Reader" --scope "/subscriptions/${AZURE_SUBSCRIPTION_ID}" --assignee-principal-type ServicePrincipal; do
       sleep 5
     done
+
+    # Jobs that install ASO's authorization.azure.com CRDs through
+    # ADDITIONAL_ASO_CRDS apply ASO RoleAssignment resources as this identity.
+    # Format: https://learn.microsoft.com/azure/role-based-access-control/delegate-role-assignments-examples#example-constrain-roles-and-principal-types
+    if [[ "${ADDITIONAL_ASO_CRDS:-}" == *authorization.azure.com/* ]]; then
+      # Comma-separated role definition GUIDs:
+      #   - Contributor (b24988ac-6180-42a0-ab88-20f7382dd24c): the cluster-autoscaler Azure
+      #     e2e template assigns it to the autoscaler's workload identity on the AKS node
+      #     resource group.
+      ASSIGNABLE_ROLE_IDS="b24988ac-6180-42a0-ab88-20f7382dd24c"
+      ROLE_ASSIGNMENT_WRITE_CONDITION="(!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${ASSIGNABLE_ROLE_IDS}} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'})"
+      ROLE_ASSIGNMENT_DELETE_CONDITION="(!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${ASSIGNABLE_ROLE_IDS}} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'})"
+      ROLE_ASSIGNMENT_CONDITION="(${ROLE_ASSIGNMENT_WRITE_CONDITION}) AND (${ROLE_ASSIGNMENT_DELETE_CONDITION})"
+      until az role assignment create --assignee-object-id "${AZURE_IDENTITY_ID_PRINCIPAL_ID}" --role "Role Based Access Control Administrator" --scope "/subscriptions/${AZURE_SUBSCRIPTION_ID}" --assignee-principal-type ServicePrincipal \
+        --condition "${ROLE_ASSIGNMENT_CONDITION}" --condition-version "2.0"; do
+        sleep 5
+      done
+    fi
 
     echo "Creating federated credentials for capz-federated-identity"
     az identity federated-credential create -n "capz-federated-identity" \
