@@ -134,8 +134,10 @@ spec:
                   All identity types except AzureCLI require this property; the value may be empty.
                 type: string
               clientSecret:
-                description: ClientSecret is a secret reference which should contain
-                  either a Service Principal password or certificate secret.
+                description: |-
+                  ClientSecret is a secret reference which should contain either a Service Principal password or certificate secret.
+                  The Secret must be in the same namespace as the AzureClusterIdentity: namespace must be empty
+                  (semantically equivalent to using the identity's namespace) or equal to the identity's namespace.
                 properties:
                   name:
                     description: name is unique within a namespace to reference a

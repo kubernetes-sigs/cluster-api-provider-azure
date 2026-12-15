@@ -1492,7 +1492,7 @@ func TestNatGatewaySpecs(t *testing.T) {
 					AllowedNamespaces: &infrav1.AllowedNamespaces{},
 				},
 			}
-			fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
+			fakeSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}, Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
 
 			initObjects := []runtime.Object{&tt.vnet, fakeIdentity, fakeSecret}
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(initObjects...).Build()
@@ -1893,7 +1893,7 @@ func TestSubnetSpecs(t *testing.T) {
 					AllowedNamespaces: &infrav1.AllowedNamespaces{},
 				},
 			}
-			fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
+			fakeSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}, Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
 
 			initObjects := []runtime.Object{&tt.vnet, fakeIdentity, fakeSecret}
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(initObjects...).Build()
@@ -2022,7 +2022,7 @@ func TestIsVnetManaged(t *testing.T) {
 					AllowedNamespaces: &infrav1.AllowedNamespaces{},
 				},
 			}
-			fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
+			fakeSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}, Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
 
 			initObjects := []runtime.Object{&tt.vnet, fakeIdentity, fakeSecret}
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(initObjects...).Build()
@@ -4460,7 +4460,7 @@ func TestPrivateLinks(t *testing.T) {
 					AllowedNamespaces: &infrav1.AllowedNamespaces{},
 				},
 			}
-			fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
+			fakeSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: fakeClusterNamespace}, Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
 
 			initObjects := []runtime.Object{cluster, &tc.azureCluster, fakeIdentity, fakeSecret}
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(initObjects...).Build()

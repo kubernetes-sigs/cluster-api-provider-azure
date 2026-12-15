@@ -58,6 +58,8 @@ type AzureClusterIdentitySpec struct {
 	// +optional
 	ClientID string `json:"clientID"` // Keep omitempty off so typed clients preserve an explicitly empty value.
 	// ClientSecret is a secret reference which should contain either a Service Principal password or certificate secret.
+	// The Secret must be in the same namespace as the AzureClusterIdentity: namespace must be empty
+	// (semantically equivalent to using the identity's namespace) or equal to the identity's namespace.
 	// +optional
 	ClientSecret corev1.SecretReference `json:"clientSecret,omitempty"`
 	// CertPath is the path where certificates exist. When set, it takes precedence over ClientSecret for types that use certs like ServicePrincipalCertificate.
