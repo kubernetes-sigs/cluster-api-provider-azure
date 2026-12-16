@@ -43,6 +43,9 @@ import (
 	"sigs.k8s.io/cluster-api-provider-azure/azure/scope"
 )
 
+// userAssignedIdentityCredentialsTestPath is a sample UserAssignedIdentityCredentials file.
+const userAssignedIdentityCredentialsTestPath = "../test/setup/credentials.json"
+
 func TestASOSecretReconcile(t *testing.T) {
 	os.Setenv("AZURE_CLIENT_ID", "fooClient")             //nolint:gosec,usetesting // we want to use os.Setenv here instead of t.Setenv
 	os.Setenv("AZURE_CLIENT_SECRET", "fooSecret")         //nolint:gosec,usetesting // we want to use os.Setenv here instead of t.Setenv
@@ -532,6 +535,80 @@ func TestASOSecretReconcile(t *testing.T) {
 					"AZURE_TENANT_ID":       []byte("fooTenant"),
 					"AZURE_CLIENT_ID":       []byte("fooClient"),
 					"AUTH_MODE":             []byte("podidentity"),
+				}
+			}),
+		},
+		"should reconcile normally for AzureCluster with an IdentityRef of type UserAssignedIdentityCredential and no clientSecret": {
+			clusterName: defaultAzureCluster.Name,
+			objects: []runtime.Object{
+				getASOAzureCluster(func(c *infrav1.AzureCluster) {
+					c.Spec.IdentityRef = &corev1.ObjectReference{
+						Name:      "my-azure-cluster-identity",
+						Namespace: "default",
+					}
+				}),
+				getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
+					identity.Spec.Type = infrav1.UserAssignedIdentityCredential
+					identity.Spec.UserAssignedIdentityCredentialsPath = userAssignedIdentityCredentialsTestPath
+				}),
+				defaultCluster,
+			},
+			asoSecret: getASOSecret(defaultAzureCluster, func(s *corev1.Secret) {
+				s.Data = map[string][]byte{
+					"AZURE_SUBSCRIPTION_ID": []byte("123"),
+					"AZURE_TENANT_ID":       []byte("fooTenant"),
+					"AZURE_CLIENT_ID":       []byte("fooClient"),
+				}
+			}),
+		},
+		"should reconcile normally for AzureManagedControlPlane with an IdentityRef of type UserAssignedIdentityCredential and no clientSecret": {
+			clusterName: defaultAzureManagedControlPlane.Name,
+			objects: []runtime.Object{
+				getASOAzureManagedControlPlane(func(c *infrav1.AzureManagedControlPlane) {
+					c.Spec.IdentityRef = &corev1.ObjectReference{
+						Name:      "my-azure-cluster-identity",
+						Namespace: "default",
+					}
+				}),
+				getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
+					identity.Spec.Type = infrav1.UserAssignedIdentityCredential
+					identity.Spec.UserAssignedIdentityCredentialsPath = userAssignedIdentityCredentialsTestPath
+				}),
+				defaultCluster,
+			},
+			asoSecret: getASOSecret(defaultAzureManagedControlPlane, func(s *corev1.Secret) {
+				s.Data = map[string][]byte{
+					"AZURE_SUBSCRIPTION_ID": []byte("fooSubscription"),
+					"AZURE_TENANT_ID":       []byte("fooTenant"),
+					"AZURE_CLIENT_ID":       []byte("fooClient"),
+				}
+			}),
+		},
+		"should not read clientSecret for an IdentityRef of type UserAssignedIdentityCredential": {
+			clusterName: defaultAzureCluster.Name,
+			objects: []runtime.Object{
+				getASOAzureCluster(func(c *infrav1.AzureCluster) {
+					c.Spec.IdentityRef = &corev1.ObjectReference{
+						Name:      "my-azure-cluster-identity",
+						Namespace: "default",
+					}
+				}),
+				getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
+					identity.Spec.Type = infrav1.UserAssignedIdentityCredential
+					identity.Spec.UserAssignedIdentityCredentialsPath = userAssignedIdentityCredentialsTestPath
+					// The referenced Secret does not exist. Nothing from it is used for this type.
+					identity.Spec.ClientSecret = corev1.SecretReference{
+						Name:      "fooSecret",
+						Namespace: "default",
+					}
+				}),
+				defaultCluster,
+			},
+			asoSecret: getASOSecret(defaultAzureCluster, func(s *corev1.Secret) {
+				s.Data = map[string][]byte{
+					"AZURE_SUBSCRIPTION_ID": []byte("123"),
+					"AZURE_TENANT_ID":       []byte("fooTenant"),
+					"AZURE_CLIENT_ID":       []byte("fooClient"),
 				}
 			}),
 		},
