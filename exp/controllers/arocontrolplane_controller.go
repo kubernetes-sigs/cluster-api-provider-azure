@@ -41,7 +41,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"sigs.k8s.io/cluster-api-provider-azure/azure/scope"
@@ -89,15 +88,10 @@ func (r *AROControlPlaneReconciler) SetupWithManager(ctx context.Context, mgr ct
 	// Build controller - ASO resource watches are handled dynamically via external.ObjectTracker
 	c, err := ctrl.NewControllerManagedBy(mgr).
 		WithOptions(options).
+		// Every update is reconciled, like for the AROCluster: CAPI adds the Cluster owner reference without changing
+		// the generation, the labels or the annotations, and the control plane waits for it.
 		For(&cplane.AROControlPlane{}, builder.WithPredicates(
-			predicate.And(
-				predicates.ResourceHasFilterLabel(mgr.GetScheme(), log, r.WatchFilterValue),
-				predicate.Or(
-					predicate.GenerationChangedPredicate{},
-					predicate.AnnotationChangedPredicate{},
-					predicate.LabelChangedPredicate{},
-				),
-			),
+			predicates.ResourceHasFilterLabel(mgr.GetScheme(), log, r.WatchFilterValue),
 		)).
 		Watches(&clusterv1.Cluster{},
 			handler.EnqueueRequestsFromMapFunc(clusterToAROControlPlane),
