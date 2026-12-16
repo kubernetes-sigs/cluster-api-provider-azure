@@ -347,7 +347,7 @@ func (asos *ASOSecretReconciler) createSecretFromClusterIdentity(ctx context.Con
 
 		newASOSecret.Data[asoconfig.AzureClientCertificate] = certsContent
 		newASOSecret.Data[asoconfig.AzureClientCertificatePassword] = []byte{}
-	} else {
+	} else if identityUsesClientSecret(identity.Spec.Type) {
 		// Fetch identity secret, if it exists
 		key = types.NamespacedName{
 			Namespace: identity.Spec.ClientSecret.Namespace,
@@ -368,4 +368,15 @@ func (asos *ASOSecretReconciler) createSecretFromClusterIdentity(ctx context.Con
 		}
 	}
 	return newASOSecret, nil
+}
+
+// identityUsesClientSecret reports whether a secret for an identity of the
+// given type is built from the Secret referenced by spec.clientSecret.
+func identityUsesClientSecret(identityType infrav1.IdentityType) bool {
+	switch identityType {
+	case infrav1.ServicePrincipal, infrav1.ManualServicePrincipal, infrav1.ServicePrincipalCertificate:
+		return true
+	default:
+		return false
+	}
 }
