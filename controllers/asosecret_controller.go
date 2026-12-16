@@ -176,7 +176,7 @@ func (asos *ASOSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			CredentialCache: asos.CredentialCache,
 		})
 		if err != nil {
-			return reconcile.Result{}, asos.handleCertPathNotAllowed(ctx, asoSecretOwner, cluster, errors.Wrap(err, "failed to create scope"))
+			return reconcile.Result{}, asos.handleScopeError(ctx, asoSecretOwner, cluster, clusterIdentity, err)
 		}
 
 		azureClient = clusterScope.AzureClients
@@ -203,7 +203,7 @@ func (asos *ASOSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			CredentialCache: asos.CredentialCache,
 		})
 		if err != nil {
-			return reconcile.Result{}, asos.handleCertPathNotAllowed(ctx, asoSecretOwner, cluster, errors.Wrap(err, "failed to create scope"))
+			return reconcile.Result{}, asos.handleScopeError(ctx, asoSecretOwner, cluster, clusterIdentity, err)
 		}
 
 		azureClient = clusterScope.AzureClients
@@ -308,6 +308,45 @@ func (asos *ASOSecretReconciler) handleCertPathNotAllowed(ctx context.Context, a
 		return kerrors.NewAggregate([]error{err, delErr})
 	}
 	return err
+}
+
+// handleScopeError returns the error from creating the cluster scope, after
+// the certPath cleanup of handleCertPathNotAllowed if it applies. Creating the
+// scope also builds the identity's credential, which can fail for reasons
+// unrelated to spec.certPath, for example a
+// spec.userAssignedIdentityCredentialsPath that is not allowed. The certPath
+// cleanup must not depend on that, so unless err already is a certPath error,
+// the identity's spec.certPath is checked on its own.
+func (asos *ASOSecretReconciler) handleScopeError(ctx context.Context, asoSecretOwner client.Object, cluster *clusterv1.Cluster, identityRef *corev1.ObjectReference, err error) error {
+	err = errors.Wrap(err, "failed to create scope")
+	if !errors.Is(err, azure.ErrCertPathNotAllowed) && identityRef != nil {
+		// If the identity cannot be fetched, err already says why.
+		if identity, getErr := GetClusterIdentityFromRef(ctx, asos.Client, asoSecretOwner.GetNamespace(), identityRef); getErr == nil {
+			if certErr := identityCertPathNotAllowed(identity); certErr != nil {
+				err = kerrors.NewAggregate([]error{err, certErr})
+			}
+		}
+	}
+	return asos.handleCertPathNotAllowed(ctx, asoSecretOwner, cluster, err)
+}
+
+// identityCertPathNotAllowed returns an error wrapping azure.ErrCertPathNotAllowed
+// if identity has a spec.certPath that createSecretFromClusterIdentity would
+// refuse. It does not read the file.
+func identityCertPathNotAllowed(identity *infrav1.AzureClusterIdentity) error {
+	if identity == nil || identity.Spec.CertPath == "" {
+		return nil
+	}
+	// createSecretFromClusterIdentity returns before it reads certPath for
+	// these types, so a certPath they carry is unused and never copied.
+	switch identity.Spec.Type {
+	case infrav1.AzureCLI, infrav1.WorkloadIdentity, infrav1.UserAssignedMSI:
+		return nil
+	}
+	if err := azure.CheckIdentityCertPath(identity.Spec.CertPath); errors.Is(err, azure.ErrCertPathNotAllowed) {
+		return errors.Wrap(err, "failed to read certificate file")
+	}
+	return nil
 }
 
 func hasASOSecretOwner(secret *corev1.Secret, expected metav1.OwnerReference) bool {

@@ -18,11 +18,11 @@ package azure
 
 import (
 	"context"
+	"path/filepath"
 	"sync"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
-	"github.com/Azure/msi-dataplane/pkg/dataplane"
 	"github.com/go-logr/logr"
 )
 
@@ -66,6 +66,10 @@ type credentialCacheKey struct {
 	clientID       string
 	secret         string
 	subscriptionID string
+	// credsPath is the cleaned managed identity credentials file path, for
+	// CredentialTypeUserAssignedManagedIdentity. The file decides which
+	// identity the credential authenticates as.
+	credsPath string
 }
 
 // NewCredentialCache creates a new, empty CredentialCache.
@@ -159,6 +163,10 @@ func (c *credentialCache) GetOrStoreUserAssignedManagedIdentityCredentials(ctx c
 		credentialCacheKey{
 			authorityHost:  opts.Cloud.ActiveDirectoryAuthorityHost,
 			credentialType: CredentialTypeUserAssignedManagedIdentity,
+			// Key on the file, not its contents: the credential reloads the
+			// file itself when it is rotated. Identities that use different
+			// files must not share a credential.
+			credsPath: filepath.Clean(credsPath),
 		},
 		func() (azcore.TokenCredential, error) {
 			return c.credFactory.newUserAssignedManagedIdentityCredentials(ctx, credsPath, opts, logger)
@@ -202,8 +210,12 @@ func (azureCredentialFactory) newWorkloadIdentityCredential(opts *azidentity.Wor
 	return azidentity.NewWorkloadIdentityCredential(opts)
 }
 
-func (azureCredentialFactory) newUserAssignedManagedIdentityCredentials(ctx context.Context, credsPath string, opts azcore.ClientOptions, logger *logr.Logger) (azcore.TokenCredential, error) {
-	return dataplane.NewUserAssignedIdentityCredential(ctx, credsPath, dataplane.WithClientOpts(opts), dataplane.WithLogger(logger))
+// newUserAssignedManagedIdentityCredentials reads credsPath only inside the
+// directories allowed by SetIdentityCredentialsPathAllowedDirs, on the first
+// load and on every reload. ctx is unused: the credential has no background
+// goroutine to stop.
+func (azureCredentialFactory) newUserAssignedManagedIdentityCredentials(_ context.Context, credsPath string, opts azcore.ClientOptions, logger *logr.Logger) (azcore.TokenCredential, error) {
+	return newUserAssignedIdentityCredential(credsPath, opts, logger)
 }
 
 func (azureCredentialFactory) newAzureCLICredential(opts *azidentity.AzureCLICredentialOptions) (azcore.TokenCredential, error) {

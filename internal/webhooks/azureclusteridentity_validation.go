@@ -58,6 +58,19 @@ func validateAzureClusterIdentity(old, c *infrav1.AzureClusterIdentity) (admissi
 			}
 		}
 	}
+	if c.Spec.Type == infrav1.UserAssignedIdentityCredential {
+		if err := azure.ValidateIdentityCredentialsPath(c.Spec.UserAssignedIdentityCredentialsPath); err != nil {
+			// As for certPath: reject new or changed paths, and only warn about
+			// an unchanged one stored before this check existed, so the object
+			// can still be edited, for example to move the path into an allowed
+			// directory. The controllers refuse to read it either way.
+			if old != nil && old.Spec.UserAssignedIdentityCredentialsPath == c.Spec.UserAssignedIdentityCredentialsPath {
+				warnings = append(warnings, fmt.Sprintf("spec.userAssignedIdentityCredentialsPath: %v; the controller will not read this file", err))
+			} else {
+				allErrs = append(allErrs, field.Invalid(field.NewPath("spec", "userAssignedIdentityCredentialsPath"), c.Spec.UserAssignedIdentityCredentialsPath, err.Error()))
+			}
+		}
+	}
 	if len(allErrs) == 0 {
 		return warnings, nil
 	}
