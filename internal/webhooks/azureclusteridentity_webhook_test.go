@@ -302,3 +302,126 @@ func TestAzureClusterIdentity_ValidateCertPath(t *testing.T) {
 		})
 	}
 }
+
+func TestAzureClusterIdentity_ValidateCredentialsPath(t *testing.T) {
+	const allowedDir = "/etc/capz/mi"
+	const operatorCreds = "/etc/capz/operator/credentials.json" //nolint:gosec // a path, not a credential
+	uaiIdentity := func(credsPath string) *infrav1.AzureClusterIdentity {
+		return &infrav1.AzureClusterIdentity{
+			Spec: infrav1.AzureClusterIdentitySpec{
+				Type:                                infrav1.UserAssignedIdentityCredential,
+				ClientID:                            fakeClientID,
+				TenantID:                            fakeTenantID,
+				UserAssignedIdentityCredentialsPath: credsPath,
+			},
+		}
+	}
+
+	tests := []struct {
+		name        string
+		allowedDirs []string
+		old         *infrav1.AzureClusterIdentity
+		new         *infrav1.AzureClusterIdentity
+		wantErr     string
+		wantWarning string
+	}{
+		{
+			name:    "create while the type is disabled",
+			new:     uaiIdentity(operatorCreds),
+			wantErr: "reading managed identity credentials from the manager filesystem is disabled",
+		},
+		{
+			name:        "create inside an allowed dir",
+			allowedDirs: []string{allowedDir},
+			new:         uaiIdentity(allowedDir + "/team-a/credentials.json"),
+		},
+		{
+			name:        "create outside the allowed dirs",
+			allowedDirs: []string{allowedDir},
+			new:         uaiIdentity(operatorCreds),
+			wantErr:     "is not inside a directory allowed by --identity-credentials-path-allowed-dirs",
+		},
+		{
+			name:        "create traversing out of an allowed dir",
+			allowedDirs: []string{allowedDir},
+			new:         uaiIdentity(allowedDir + "/../operator/credentials.json"),
+			wantErr:     `must not contain ".."`,
+		},
+		{
+			name:        "create with a relative path",
+			allowedDirs: []string{allowedDir},
+			new:         uaiIdentity("credentials.json"),
+			wantErr:     "must be an absolute path",
+		},
+		{
+			name:        "create without a path",
+			allowedDirs: []string{allowedDir},
+			new:         uaiIdentity(""),
+			wantErr:     "must be an absolute path",
+		},
+		{
+			name:    "other identity types are not checked",
+			new:     &infrav1.AzureClusterIdentity{Spec: infrav1.AzureClusterIdentitySpec{Type: infrav1.WorkloadIdentity, ClientID: fakeClientID, TenantID: fakeTenantID}},
+			wantErr: "",
+		},
+		{
+			name:    "update changing to a disallowed path",
+			old:     uaiIdentity(""),
+			new:     uaiIdentity(operatorCreds),
+			wantErr: "reading managed identity credentials from the manager filesystem is disabled",
+		},
+		{
+			name:        "update keeping a stored disallowed path only warns",
+			old:         uaiIdentity(operatorCreds),
+			new:         uaiIdentity(operatorCreds),
+			wantWarning: "the controller will not read this file",
+		},
+		{
+			name:        "update keeping a stored path outside the allowed dirs only warns",
+			allowedDirs: []string{allowedDir},
+			old:         uaiIdentity(operatorCreds),
+			new:         uaiIdentity(operatorCreds),
+			wantWarning: "spec.userAssignedIdentityCredentialsPath",
+		},
+		{
+			name:        "update moving the path into an allowed dir",
+			allowedDirs: []string{allowedDir},
+			old:         uaiIdentity(operatorCreds),
+			new:         uaiIdentity(allowedDir + "/credentials.json"),
+		},
+		{
+			name:        "update moving the path from an allowed dir to the operator's file",
+			allowedDirs: []string{allowedDir},
+			old:         uaiIdentity(allowedDir + "/credentials.json"),
+			new:         uaiIdentity(operatorCreds),
+			wantErr:     "is not inside a directory allowed by --identity-credentials-path-allowed-dirs",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			g.Expect(azure.SetIdentityCredentialsPathAllowedDirs(tc.allowedDirs)).To(Succeed())
+			t.Cleanup(func() { _ = azure.SetIdentityCredentialsPathAllowedDirs(nil) })
+
+			var warnings admission.Warnings
+			var err error
+			if tc.old == nil {
+				warnings, err = (&AzureClusterIdentityWebhook{}).ValidateCreate(t.Context(), tc.new)
+			} else {
+				warnings, err = (&AzureClusterIdentityWebhook{}).ValidateUpdate(t.Context(), tc.old, tc.new)
+			}
+			if tc.wantErr != "" {
+				g.Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
+				g.Expect(apierrors.IsInvalid(err)).To(BeTrue())
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+			if tc.wantWarning != "" {
+				g.Expect(warnings).To(ContainElement(ContainSubstring(tc.wantWarning)))
+			} else {
+				g.Expect(warnings).To(BeEmpty())
+			}
+		})
+	}
+}

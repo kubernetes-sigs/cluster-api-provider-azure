@@ -144,9 +144,35 @@ func TestASOSecretReconcile(t *testing.T) {
 		}}, changes...)...)
 	}
 
+	// legacyCredentialsIdentity is a UserAssignedIdentityCredential identity
+	// that also sets certPath, as an older CAPZ version accepted. Its
+	// credentials path is not allowed, so creating the cluster scope fails
+	// before the ASO secret is built.
+	legacyCredentialsIdentity := func(certPath string) *infrav1.AzureClusterIdentity {
+		return getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
+			identity.Spec.Type = infrav1.UserAssignedIdentityCredential
+			identity.Spec.UserAssignedIdentityCredentialsPath = "/etc/capz/identity-credentials/credentials.json"
+			identity.Spec.CertPath = certPath
+		})
+	}
+
+	// unusedCertPathASOSecret is a valid ASO secret for an identity type that
+	// never reads certPath.
+	unusedCertPathASOSecret := func(authMode string) *corev1.Secret {
+		return getASOSecret(defaultAzureCluster, func(s *corev1.Secret) {
+			s.Data = map[string][]byte{
+				"AZURE_SUBSCRIPTION_ID": []byte("123"),
+				"AZURE_TENANT_ID":       []byte("fooTenant"),
+				"AZURE_CLIENT_ID":       []byte("fooClient"),
+				"AUTH_MODE":             []byte(authMode),
+			}
+		})
+	}
+
 	cases := map[string]struct {
 		clusterName string
 		objects     []runtime.Object
+		env         map[string]string
 		certDirs    []string
 		err         string
 		event       string
@@ -397,6 +423,104 @@ func TestASOSecretReconcile(t *testing.T) {
 			err:      "resolves to a file outside the directory allowed by --identity-cert-path-allowed-dirs",
 			event:    "CertPathNotAllowed",
 		},
+		"should delete a CAPZ-owned ASO secret holding a disallowed certPath file when creating the scope fails first": {
+			clusterName: defaultAzureCluster.Name,
+			objects: []runtime.Object{
+				getASOAzureCluster(identityRef),
+				legacyCredentialsIdentity(outsideCertPath),
+				staleCertSecret(),
+				defaultCluster,
+			},
+			certDirs: []string{allowedCertDir},
+			err:      "spec.userAssignedIdentityCredentialsPath is not allowed",
+			event:    "CertPathNotAllowed",
+		},
+		"should delete a CAPZ-owned ASO secret for an AzureManagedControlPlane when creating the scope fails first": {
+			clusterName: defaultAzureManagedControlPlane.Name,
+			objects: []runtime.Object{
+				getASOAzureManagedControlPlane(func(c *infrav1.AzureManagedControlPlane) {
+					c.Spec.IdentityRef = &corev1.ObjectReference{
+						Name:      "my-azure-cluster-identity",
+						Namespace: "default",
+					}
+				}),
+				legacyCredentialsIdentity(escapeCertPath),
+				getASOSecret(defaultAzureManagedControlPlane, func(s *corev1.Secret) {
+					s.Data = map[string][]byte{"AZURE_CLIENT_CERTIFICATE": []byte(outsideFileContent)}
+				}),
+				defaultCluster,
+			},
+			certDirs: []string{allowedCertDir},
+			err:      "resolves to a file outside the directory allowed by --identity-cert-path-allowed-dirs",
+			event:    "CertPathNotAllowed",
+		},
+		"should defer deleting the ASO secret while paused when creating the scope fails first": {
+			clusterName: defaultAzureCluster.Name,
+			objects: []runtime.Object{
+				getASOAzureCluster(identityRef),
+				legacyCredentialsIdentity(outsideCertPath),
+				staleCertSecret(),
+				getASOCluster(func(c *clusterv1.Cluster) {
+					c.Spec.Paused = ptr.To(true)
+				}),
+			},
+			certDirs:     []string{allowedCertDir},
+			err:          "spec.userAssignedIdentityCredentialsPath is not allowed",
+			event:        "CertPathNotAllowed",
+			staleContent: true,
+			asoSecret:    staleCertSecret(),
+		},
+		"should keep the ASO secret when creating the scope fails and certPath is allowed": {
+			clusterName: defaultAzureCluster.Name,
+			objects: []runtime.Object{
+				getASOAzureCluster(identityRef),
+				legacyCredentialsIdentity(allowedCertPath),
+				certASOSecret(testCert, []byte("")),
+				defaultCluster,
+			},
+			certDirs:  []string{allowedCertDir},
+			err:       "spec.userAssignedIdentityCredentialsPath is not allowed",
+			noEvent:   "CertPathNotAllowed",
+			asoSecret: certASOSecret(testCert, []byte("")),
+		},
+		"should keep the ASO secret of a WorkloadIdentity identity with an unused certPath when creating the scope fails": {
+			clusterName: defaultAzureCluster.Name,
+			objects: []runtime.Object{
+				getASOAzureCluster(identityRef, func(c *infrav1.AzureCluster) {
+					c.Spec.SubscriptionID = ""
+				}),
+				getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
+					identity.Spec.Type = infrav1.WorkloadIdentity
+					identity.Spec.CertPath = outsideCertPath
+				}),
+				unusedCertPathASOSecret("workloadidentity"),
+				defaultCluster,
+			},
+			env:       map[string]string{"AZURE_SUBSCRIPTION_ID": ""},
+			certDirs:  []string{allowedCertDir},
+			err:       "subscriptionID is not set",
+			noEvent:   "CertPathNotAllowed",
+			asoSecret: unusedCertPathASOSecret("workloadidentity"),
+		},
+		"should keep the ASO secret of a UserAssignedMSI identity with an unused certPath when creating the scope fails": {
+			clusterName: defaultAzureCluster.Name,
+			objects: []runtime.Object{
+				getASOAzureCluster(identityRef, func(c *infrav1.AzureCluster) {
+					c.Spec.SubscriptionID = ""
+				}),
+				getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
+					identity.Spec.Type = infrav1.UserAssignedMSI
+					identity.Spec.CertPath = outsideCertPath
+				}),
+				unusedCertPathASOSecret("podidentity"),
+				defaultCluster,
+			},
+			env:       map[string]string{"AZURE_SUBSCRIPTION_ID": ""},
+			certDirs:  []string{allowedCertDir},
+			err:       "subscriptionID is not set",
+			noEvent:   "CertPathNotAllowed",
+			asoSecret: unusedCertPathASOSecret("podidentity"),
+		},
 		"should keep the ASO secret when an allowed certPath cannot be read": {
 			clusterName: defaultAzureCluster.Name,
 			objects: []runtime.Object{
@@ -597,6 +721,9 @@ func TestASOSecretReconcile(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			g := NewWithT(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
 			g.Expect(azure.SetIdentityCertPathAllowedDirs(tc.certDirs)).To(Succeed())
 			t.Cleanup(func() { _ = azure.SetIdentityCertPathAllowedDirs(nil) })
 			clientBuilder := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(tc.objects...).Build()

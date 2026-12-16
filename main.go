@@ -116,6 +116,7 @@ var (
 	enableTracing                      bool
 	disableControllersOrWebhooks       []string
 	identityCertPathAllowedDirs        []string
+	identityCredentialsPathAllowedDirs []string
 )
 
 // InitFlags initializes all command-line flags.
@@ -275,6 +276,14 @@ func InitFlags(fs *pflag.FlagSet) {
 			"Only operator-mounted certificate directories belong here. If unset, spec.certPath is rejected and certificates must be referenced through spec.clientSecret.",
 	)
 
+	fs.StringSliceVar(&identityCredentialsPathAllowedDirs,
+		azure.IdentityCredentialsPathAllowedDirsFlag,
+		[]string{},
+		"Comma-separated list of absolute, non-nested directories, without \"..\", that AzureClusterIdentity spec.userAssignedIdentityCredentialsPath may use. "+
+			"Only operator-mounted managed identity credentials directories belong here, and none may overlap --"+azure.IdentityCertPathAllowedDirsFlag+". "+
+			"If unset, the UserAssignedIdentityCredential identity type is rejected.",
+	)
+
 	flags.AddManagerOptions(fs, &managerOptions)
 
 	feature.MutableGates.AddFlag(fs)
@@ -320,6 +329,10 @@ func main() {
 	}
 
 	if err := azure.SetIdentityCertPathAllowedDirs(identityCertPathAllowedDirs); err != nil {
+		setupLog.Error(err, "Unable to start manager: invalid flags")
+		os.Exit(1)
+	}
+	if err := azure.SetIdentityCredentialsPathAllowedDirs(identityCredentialsPathAllowedDirs); err != nil {
 		setupLog.Error(err, "Unable to start manager: invalid flags")
 		os.Exit(1)
 	}
