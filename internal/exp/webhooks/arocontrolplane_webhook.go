@@ -82,16 +82,32 @@ func validateAROControlPlane(m *controlplanev1beta2.AROControlPlane) error {
 
 	resources, errs := validateEmbeddedResources(m.Spec.Resources, resourcesPath)
 	allErrs = append(allErrs, errs...)
+	hasCluster := false
 	for _, r := range resources {
+		// An AROControlPlane manages only the HcpOpenShiftCluster and its ExternalAuths, in its own namespace. The
+		// AROCluster manages the infrastructure they reference, and the AROMachinePools the node pools.
+		if !r.isARO(hcpOpenShiftClusterKind) && !r.isARO(hcpOpenShiftClustersExternalAuthKind) {
+			allErrs = append(allErrs, field.NotSupported(r.path.Child("kind"), r.gvk.GroupKind().String(),
+				[]string{hcpOpenShiftClusterKind + "." + aroHCPGroup, hcpOpenShiftClustersExternalAuthKind + "." + aroHCPGroup}))
+			continue
+		}
+		if ns := r.obj.GetNamespace(); ns != "" && ns != m.Namespace {
+			allErrs = append(allErrs, field.Invalid(r.path.Child("metadata", "namespace"), ns,
+				"must be empty or the namespace of the AROControlPlane, "+m.Namespace))
+		}
 		if !r.isARO(hcpOpenShiftClusterKind) {
 			continue
 		}
+		hasCluster = true
 		allErrs = append(allErrs, validateHcpOpenShiftClusterName(r)...)
-		// Without identityRef, CAPZ has no Azure credentials to create or rotate the KMS key, so the key version
-		// must be supplied by the user.
-		if m.Spec.IdentityRef == nil {
-			allErrs = append(allErrs, validateEncryptionKeyVersion(r)...)
-		}
+		// CAPZ does not create the KMS key, so the key name and version must be set directly or imported from a
+		// ConfigMap, for example one written by an ASO VaultKey.
+		allErrs = append(allErrs, validateEncryptionKey(r)...)
+	}
+	// A malformed entry is reported above and may be the intended cluster, so only require one when all entries parse.
+	if !hasCluster && len(errs) == 0 {
+		allErrs = append(allErrs, field.Required(resourcesPath,
+			"at least one "+hcpOpenShiftClusterKind+" resource from the "+aroHCPGroup+" group must be specified"))
 	}
 	return allErrs.ToAggregate()
 }
@@ -110,9 +126,16 @@ func validateHcpOpenShiftClusterName(r embeddedResource) field.ErrorList {
 	return nil
 }
 
-// validateEncryptionKeyVersion requires spec.properties.etcd.dataEncryption.customerManaged.kms.activeKey.version
-// when KMS encryption is configured on an HcpOpenShiftCluster.
-func validateEncryptionKeyVersion(r embeddedResource) field.ErrorList {
+const (
+	activeKeyNameField    = "name"
+	activeKeyVersionField = "version"
+)
+
+// validateEncryptionKey requires the name and version of
+// spec.properties.etcd.dataEncryption.customerManaged.kms.activeKey when KMS encryption is configured on an
+// HcpOpenShiftCluster. Each may be set directly (name, version) or imported from a ConfigMap
+// (nameFromConfig, versionFromConfig).
+func validateEncryptionKey(r embeddedResource) field.ErrorList {
 	kmsFields := []string{"spec", "properties", "etcd", "dataEncryption", "customerManaged", "kms"}
 	kms, found, _ := unstructured.NestedMap(r.obj.Object, kmsFields...)
 	if !found || kms == nil {
@@ -124,9 +147,24 @@ func validateEncryptionKeyVersion(r embeddedResource) field.ErrorList {
 	if !ok {
 		return field.ErrorList{field.Required(activeKeyPath, "activeKey is required when KMS encryption is configured")}
 	}
-	if version, _ := activeKey["version"].(string); version == "" {
-		return field.ErrorList{field.Required(activeKeyPath.Child("version"),
-			"activeKey.version is required when identityRef is not set - CAPZ cannot auto-create or propagate the encryption key without Azure credentials")}
+	var allErrs field.ErrorList
+	for _, f := range []string{activeKeyNameField, activeKeyVersionField} {
+		if !hasValueOrConfigRef(activeKey, f) {
+			allErrs = append(allErrs, field.Required(activeKeyPath.Child(f),
+				"activeKey."+f+" or a complete activeKey."+f+"FromConfig reference (name and key) is required when KMS encryption is configured"))
+		}
 	}
-	return nil
+	return allErrs
+}
+
+// hasValueOrConfigRef reports whether m sets field to a non-empty string or sets fieldFromConfig to a ConfigMap
+// reference with a non-empty name and key.
+func hasValueOrConfigRef(m map[string]any, field string) bool {
+	if v, _ := m[field].(string); strings.TrimSpace(v) != "" {
+		return true
+	}
+	ref, _ := m[field+"FromConfig"].(map[string]any)
+	name, _ := ref["name"].(string)
+	key, _ := ref["key"].(string)
+	return strings.TrimSpace(name) != "" && strings.TrimSpace(key) != ""
 }

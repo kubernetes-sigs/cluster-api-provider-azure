@@ -32,8 +32,9 @@ const (
 	// aroHCPGroup is the ASO API group of the ARO HCP resources.
 	aroHCPGroup = "redhatopenshift.azure.com"
 
-	hcpOpenShiftClusterKind          = "HcpOpenShiftCluster"
-	hcpOpenShiftClustersNodePoolKind = "HcpOpenShiftClustersNodePool"
+	hcpOpenShiftClusterKind              = "HcpOpenShiftCluster"
+	hcpOpenShiftClustersExternalAuthKind = "HcpOpenShiftClustersExternalAuth"
+	hcpOpenShiftClustersNodePoolKind     = "HcpOpenShiftClustersNodePool"
 )
 
 // aroFeatureDisabledError rejects the creation of an ARO resource while the ARO feature gate is disabled.
