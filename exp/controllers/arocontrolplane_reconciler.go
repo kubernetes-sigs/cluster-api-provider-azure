@@ -218,7 +218,7 @@ func (s *aroControlPlaneService) reconcile(ctx context.Context) error {
 	// ASO resolves ConfigMap references (for example activeKey.nameFromConfig/versionFromConfig exported by a
 	// VaultKey) and retries while they are unavailable, so CAPZ applies the resources without waiting for them.
 	resources, err := mutators.ApplyMutators(ctx, s.scope.ControlPlane.Spec.Resources,
-		mutators.SetHcpOpenShiftClusterDefaults(s.kubeclient, s.scope.ControlPlane, s.scope.Cluster),
+		mutators.SetHcpOpenShiftClusterDefaults(s.scope.Cluster),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to apply mutators: %w", err)

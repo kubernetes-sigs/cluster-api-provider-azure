@@ -141,7 +141,7 @@ func TestSetHcpOpenShiftClusterDefaults(t *testing.T) {
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			err := SetHcpOpenShiftClusterDefaults(nil, nil, cluster)(t.Context(), tc.resources)
+			err := SetHcpOpenShiftClusterDefaults(cluster)(t.Context(), tc.resources)
 			if tc.expectErr != nil {
 				g.Expect(err).To(HaveOccurred())
 				tc.expectErr(g, err)

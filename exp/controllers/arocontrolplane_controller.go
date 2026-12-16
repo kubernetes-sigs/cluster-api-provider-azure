@@ -315,7 +315,7 @@ func (r *AROControlPlaneReconciler) reconcileNormal(ctx context.Context, scope *
 	)
 	defer done()
 
-	log.Info("Reconciling AROControlPlane")
+	log.V(4).Info("reconciling normally")
 
 	if cluster == nil {
 		log.V(4).Info("Cluster Controller has not yet set OwnerRef")
@@ -391,7 +391,7 @@ func (r *AROControlPlaneReconciler) reconcilePaused(ctx context.Context, scope *
 	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.AROControlPlaneReconciler.reconcilePaused")
 	defer done()
 
-	log.Info("Reconciling AROControlPlane pause")
+	log.V(4).Info("reconciling pause")
 
 	svc := r.getNewAROControlPlaneReconciler(scope)
 	if err := svc.Pause(ctx); err != nil {
@@ -408,7 +408,7 @@ func (r *AROControlPlaneReconciler) reconcileDelete(ctx context.Context, scope *
 	)
 	defer done()
 
-	log.Info("Reconciling AROControlPlane delete")
+	log.V(4).Info("reconciling delete")
 
 	svc := r.getNewAROControlPlaneReconciler(scope)
 	if err := svc.Delete(ctx); err != nil {
