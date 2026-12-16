@@ -225,6 +225,11 @@ func TestGetTokenCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	setTestIdentityCertDirs(t, certDir)
+	// spec.userAssignedIdentityCredentialsPath is only honored inside an
+	// operator-allowed directory. The cache is mocked, so the file is not read.
+	credsDir := t.TempDir()
+	testCredsPath := filepath.Join(credsDir, "credentials.json")
+	setTestIdentityCredentialsDirs(t, credsDir)
 
 	tests := []struct {
 		name                         string
@@ -549,13 +554,13 @@ func TestGetTokenCredential(t *testing.T) {
 			identity: &infrav1.AzureClusterIdentity{
 				Spec: infrav1.AzureClusterIdentitySpec{
 					Type:                                     infrav1.UserAssignedIdentityCredential,
-					UserAssignedIdentityCredentialsPath:      "../../test/setup/credentials.json",
+					UserAssignedIdentityCredentialsPath:      testCredsPath,
 					UserAssignedIdentityCredentialsCloudType: "public",
 				},
 			},
 			cacheExpect: func(cache *mock_azure.MockCredentialCache) {
 				ctx := context.Background()
-				credsPath := "../../test/setup/credentials.json"
+				credsPath := testCredsPath
 				clientOptions := azcore.ClientOptions{
 					Cloud: cloud.Configuration{
 						ActiveDirectoryAuthorityHost: "https://login.microsoftonline.com/",
@@ -676,6 +681,73 @@ func TestGetTokenCredentialCertPathNotAllowed(t *testing.T) {
 	}
 }
 
+// setTestIdentityCredentialsDirs sets the process-wide
+// userAssignedIdentityCredentialsPath allowlist for one test. Tests that call
+// it must not run in parallel with each other.
+func setTestIdentityCredentialsDirs(t *testing.T, dirs ...string) {
+	t.Helper()
+	if err := azure.SetIdentityCredentialsPathAllowedDirs(dirs); err != nil {
+		t.Fatalf("SetIdentityCredentialsPathAllowedDirs(%v): %v", dirs, err)
+	}
+	t.Cleanup(func() { _ = azure.SetIdentityCredentialsPathAllowedDirs(nil) })
+}
+
+// TestGetTokenCredentialCredentialsPathNotAllowed covers AzureClusterIdentity
+// objects stored without admission (built directly in the fake client): a
+// userAssignedIdentityCredentialsPath outside the allowed directories must
+// fail before the cache is asked for a credential, so neither a credential
+// cached for another identity nor the file itself is used.
+func TestGetTokenCredentialCredentialsPathNotAllowed(t *testing.T) {
+	outsideDir := t.TempDir()
+	outsidePath := filepath.Join(outsideDir, "credentials.json")
+	allowedDir := t.TempDir()
+	certDir := t.TempDir()
+
+	tests := []struct {
+		name        string
+		allowedDirs []string
+		certDirs    []string
+		credsPath   string
+	}{
+		{name: "disabled by default", credsPath: outsidePath},
+		{name: "outside the allowed dir", allowedDirs: []string{allowedDir}, credsPath: outsidePath},
+		{name: "traversing out of the allowed dir", allowedDirs: []string{allowedDir}, credsPath: allowedDir + "/../" + filepath.Base(outsideDir) + "/credentials.json"},
+		{name: "relative path", allowedDirs: []string{allowedDir}, credsPath: "credentials.json"},
+		{name: "empty path", allowedDirs: []string{allowedDir}, credsPath: ""},
+		{name: "inside a certPath dir", allowedDirs: []string{allowedDir}, certDirs: []string{certDir}, credsPath: filepath.Join(certDir, "credentials.json")},
+	}
+
+	scheme := runtime.NewScheme()
+	_ = infrav1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			setTestIdentityCredentialsDirs(t, tt.allowedDirs...)
+			setTestIdentityCertDirs(t, tt.certDirs...)
+
+			identity := &infrav1.AzureClusterIdentity{
+				ObjectMeta: metav1.ObjectMeta{Name: "uai-identity", Namespace: "default"},
+				Spec: infrav1.AzureClusterIdentitySpec{
+					Type:                                infrav1.UserAssignedIdentityCredential,
+					UserAssignedIdentityCredentialsPath: tt.credsPath,
+					AllowedNamespaces:                   &infrav1.AllowedNamespaces{},
+				},
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(identity).Build()
+
+			// No cache calls are expected.
+			cache := mock_azure.NewMockCredentialCache(gomock.NewController(t))
+
+			provider, err := NewAzureCredentialsProvider(t.Context(), cache, fakeClient, &corev1.ObjectReference{Name: identity.Name, Namespace: identity.Namespace}, "default")
+			g.Expect(err).NotTo(HaveOccurred())
+			cred, err := provider.GetTokenCredential(t.Context(), "", "", "")
+			g.Expect(cred).To(BeNil())
+			g.Expect(errors.Is(err, azure.ErrCredentialsPathNotAllowed)).To(BeTrue(), "got %v", err)
+		})
+	}
+}
+
 func TestNewAzureCredentialsProviderAllowedNamespaces(t *testing.T) {
 	const (
 		clusterNS  = "cluster-ns"
@@ -784,8 +856,9 @@ func TestNewAzureCredentialsProviderAllowedNamespaces(t *testing.T) {
 					},
 				}
 				if idType == infrav1.UserAssignedIdentityCredential {
-					// A credentials file the cache would read.
+					// The credentials file must be inside a directory the operator allows.
 					credsDir := t.TempDir()
+					setTestIdentityCredentialsDirs(t, credsDir)
 					identity.Spec.UserAssignedIdentityCredentialsPath = filepath.Join(credsDir, "credentials.json")
 					g.Expect(os.WriteFile(identity.Spec.UserAssignedIdentityCredentialsPath, []byte("{}"), 0o600)).To(Succeed())
 				}
@@ -910,4 +983,81 @@ func TestParseCloudType(t *testing.T) {
 			g.Expect(parseCloudType(tt.input)).To(Equal(tt.expected))
 		})
 	}
+}
+
+// TestGetTokenCredentialKeepsCacheErrors checks that an error from the
+// credential cache, such as a credentials file that resolves outside the
+// allowed directories, can still be matched by callers.
+func TestGetTokenCredentialKeepsCacheErrors(t *testing.T) {
+	g := NewWithT(t)
+	credsDir := t.TempDir()
+	setTestIdentityCredentialsDirs(t, credsDir)
+
+	identity := &infrav1.AzureClusterIdentity{
+		ObjectMeta: metav1.ObjectMeta{Name: "uai-identity", Namespace: "default"},
+		Spec: infrav1.AzureClusterIdentitySpec{
+			Type:                                infrav1.UserAssignedIdentityCredential,
+			UserAssignedIdentityCredentialsPath: filepath.Join(credsDir, "escape.json"),
+		},
+	}
+	cacheErr := errors.Wrap(azure.ErrCredentialsPathNotAllowed, "goes through an absolute symlink")
+	cache := mock_azure.NewMockCredentialCache(gomock.NewController(t))
+	cache.EXPECT().GetOrStoreUserAssignedManagedIdentityCredentials(gomock.Any(), identity.Spec.UserAssignedIdentityCredentialsPath, gomock.Any(), gomock.Any()).
+		Return(nil, cacheErr)
+
+	provider := &AzureCredentialsProvider{Identity: identity, cache: cache}
+	cred, err := provider.GetTokenCredential(t.Context(), "", "", "")
+	g.Expect(cred).To(BeNil())
+	g.Expect(err).To(MatchError(ContainSubstring("failed to create credential: goes through an absolute symlink")))
+	g.Expect(errors.Is(err, azure.ErrCredentialsPathNotAllowed)).To(BeTrue(), "got %v", err)
+}
+
+// TestAzureClientsHashKeyCredentialsSource checks that clients cached by
+// AzureClients.HashKey, such as the resource SKU client, are not shared
+// between UserAssignedIdentityCredential identities that differ only in their
+// credentials file.
+func TestAzureClientsHashKeyCredentialsSource(t *testing.T) {
+	credsDir := t.TempDir()
+	setTestIdentityCredentialsDirs(t, credsDir)
+
+	hashKey := func(t *testing.T, identity *infrav1.AzureClusterIdentity) string {
+		t.Helper()
+		g := NewWithT(t)
+		cache := mock_azure.NewMockCredentialCache(gomock.NewController(t))
+		cache.EXPECT().GetOrStoreUserAssignedManagedIdentityCredentials(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+		cache.EXPECT().GetOrStoreManagedIdentity(gomock.Any()).AnyTimes()
+		var clients AzureClients
+		provider := &AzureCredentialsProvider{Identity: identity, cache: cache}
+		g.Expect(clients.setCredentialsWithProvider(t.Context(), "sub", "", provider)).To(Succeed())
+		return clients.HashKey()
+	}
+	uai := func(credsPath string) *infrav1.AzureClusterIdentity {
+		return &infrav1.AzureClusterIdentity{Spec: infrav1.AzureClusterIdentitySpec{
+			Type:                                infrav1.UserAssignedIdentityCredential,
+			TenantID:                            fakeTenantID,
+			ClientID:                            fakeClientID,
+			UserAssignedIdentityCredentialsPath: credsPath,
+		}}
+	}
+
+	g := NewWithT(t)
+	teamA := hashKey(t, uai(filepath.Join(credsDir, "team-a.json")))
+	teamB := hashKey(t, uai(filepath.Join(credsDir, "team-b.json")))
+	g.Expect(teamB).NotTo(Equal(teamA))
+	g.Expect(hashKey(t, uai(credsDir+"//./team-a.json"))).To(Equal(teamA))
+
+	// Other identity types keep the hash they had before.
+	msi := &infrav1.AzureClusterIdentity{Spec: infrav1.AzureClusterIdentitySpec{
+		Type:     infrav1.UserAssignedMSI,
+		TenantID: fakeTenantID,
+		ClientID: fakeClientID,
+	}}
+	before := &AzureClients{
+		cloudEnvironment: azure.PublicCloudName,
+		tenantID:         fakeTenantID,
+		clientID:         fakeClientID,
+		subscriptionID:   "sub",
+		authType:         infrav1.UserAssignedMSI,
+	}
+	g.Expect(hashKey(t, msi)).To(Equal(before.HashKey()))
 }
