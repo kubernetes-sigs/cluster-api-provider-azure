@@ -526,7 +526,7 @@ func (r *AROClusterReconciler) reconcileDelete(ctx context.Context, aroCluster *
 
 	// The resource reconciler discovers the owned resources through the recorded kinds, so it runs even when
 	// spec.resources is empty: clearing the spec must not let the finalizer go before the owned resources are gone.
-	err := r.newResourceReconciler(aroCluster, nil).Delete(ctx)
+	err := r.newResourceReconciler(aroCluster, controllers.DesiredResourcesForDelete(ctx, aroCluster.Spec.Resources)).Delete(ctx)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to delete resources: %w", err)
 	}

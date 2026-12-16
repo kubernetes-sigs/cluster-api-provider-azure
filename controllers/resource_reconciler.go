@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
@@ -64,9 +65,10 @@ type ResourceReconciler struct {
 	owner     resourceStatusObject
 	watcher   watcher
 
-	// userReconcilePolicies are the resources, by resourceKey, whose desired spec sets the ASO reconcile policy. Delete
-	// records them before it drops the desired resources, so that it keeps a reconcile policy the user asked for.
-	userReconcilePolicies sets.Set[string]
+	// legacyPauseRemovable are the resources, by resourceKey, whose skip reconcile policy owned by resourceFieldManager
+	// can only come from a pause by an earlier CAPZ version: Delete records the desired resources that don't set the
+	// reconcile policy before it drops them. Nil outside of Delete, so pruning a resource keeps the policy.
+	legacyPauseRemovable sets.Set[string]
 }
 
 // NewResourceReconciler returns a ResourceReconciler that manages the given ASO resources on behalf of owner and
@@ -97,7 +99,24 @@ func (r *ResourceReconciler) Reconcile(ctx context.Context) error {
 	return r.reconcile(ctx)
 }
 
-// Delete deletes the specified resources.
+// DesiredResourcesForDelete returns the desired resources from an owner's spec.resources for a
+// ResourceReconciler that deletes the owner's resources, so it keeps the reconcile policies the user set. Deletion
+// doesn't depend on them, so a spec that can't be parsed is logged and treated as unknown, which keeps every skip
+// reconcile policy.
+func DesiredResourcesForDelete(ctx context.Context, resources []runtime.RawExtension) []*unstructured.Unstructured {
+	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.DesiredResourcesForDelete")
+	defer done()
+	desired, err := mutators.ToUnstructured(ctx, resources)
+	if err != nil {
+		log.Error(err, "failed to parse spec.resources, keeping every skip reconcile policy of the deleted resources")
+		return nil
+	}
+	return desired
+}
+
+// Delete deletes all the resources owned by the owner. The resources the ResourceReconciler was created with are the
+// owner's desired spec: Delete only uses them to tell a skip reconcile policy the user set from one of an earlier
+// pause, see removeLegacyPausePolicy.
 func (r *ResourceReconciler) Delete(ctx context.Context) error {
 	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.ResourceReconciler.Delete")
 	defer done()
@@ -105,10 +124,10 @@ func (r *ResourceReconciler) Delete(ctx context.Context) error {
 
 	// Delete is a special case of a normal reconciliation which is equivalent to all resources from spec
 	// being deleted.
-	r.userReconcilePolicies = sets.New[string]()
+	r.legacyPauseRemovable = sets.New[string]()
 	for _, spec := range r.resources {
-		if _, ok := spec.GetAnnotations()[asoannotations.ReconcilePolicy]; ok {
-			r.userReconcilePolicies.Insert(resourceKey(spec.GroupVersionKind().GroupKind(), spec.GetName()))
+		if _, ok := spec.GetAnnotations()[asoannotations.ReconcilePolicy]; !ok {
+			r.legacyPauseRemovable.Insert(resourceKey(spec.GroupVersionKind().GroupKind(), spec.GetName()))
 		}
 	}
 	r.resources = nil
@@ -240,11 +259,13 @@ func ownsReconcilePolicy(obj metav1.Object, manager string) bool {
 
 // removeLegacyPausePolicy removes the ASO skip reconcile policy that CAPZ versions before pauseFieldManager applied
 // with resourceFieldManager to pause a resource, so ASO deletes the Azure resource when CAPZ deletes the ASO resource.
-// It keeps the policy when the desired spec of the resource set it.
+// A skip policy the user set in the desired spec is also owned by resourceFieldManager, so the policy is only removed
+// when the owner is deleted and its desired spec of the resource doesn't set it. It's kept when CAPZ can't tell who
+// set it, for a resource removed from the spec or when the spec isn't known, so ASO keeps the Azure resource.
 func (r *ResourceReconciler) removeLegacyPausePolicy(ctx context.Context, obj *metav1.PartialObjectMetadata) error {
 	if obj.GetAnnotations()[asoannotations.ReconcilePolicy] != string(asoannotations.ReconcilePolicySkip) ||
 		!ownsReconcilePolicy(obj, resourceFieldManager) ||
-		r.userReconcilePolicies.Has(resourceKey(obj.GroupVersionKind().GroupKind(), obj.GetName())) {
+		!r.legacyPauseRemovable.Has(resourceKey(obj.GroupVersionKind().GroupKind(), obj.GetName())) {
 		return nil
 	}
 	_, log, done := tele.StartSpanWithLogger(ctx, "controllers.ResourceReconciler.removeLegacyPausePolicy")

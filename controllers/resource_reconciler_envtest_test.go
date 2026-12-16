@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -176,6 +177,48 @@ var _ = Describe("ResourceReconciler pause and resume", func() {
 		Expect(deleteAndRecordPolicy(ctx, c, reconciler, userPolicy)).To(Equal(string(asoannotations.ReconcilePolicySkip)))
 	})
 
+	It("keeps a skip policy set by the spec when the owner controller deletes the resource", func() {
+		userPolicy := map[string]string{asoannotations.ReconcilePolicy: string(asoannotations.ReconcilePolicySkip)}
+		Expect(reconciler(c, userPolicy).Reconcile(ctx)).To(Succeed())
+		raw, err := json.Marshal(desired(userPolicy)[0].Object)
+		Expect(err).NotTo(HaveOccurred())
+		owner.Spec.Resources = []runtime.RawExtension{{Raw: raw}}
+
+		policy := recordPolicyOnDelete(c, func(cl client.Client) error {
+			// The controller passes the owner's spec to the ResourceReconciler it deletes the resources with.
+			controller := &AzureASOManagedClusterReconciler{
+				newResourceReconciler: func(o *infrav1.AzureASOManagedCluster, resources []*unstructured.Unstructured) resourceReconciler {
+					return NewResourceReconciler(cl, resources, o, &FakeWatcher{})
+				},
+			}
+			_, err := controller.reconcileDelete(ctx, owner)
+			return err
+		})
+		Expect(policy).To(Equal(string(asoannotations.ReconcilePolicySkip)), "ASO must keep the Azure resource the user asked to skip")
+	})
+
+	It("keeps a skip policy set by the spec when the resource is removed from the spec", func() {
+		userPolicy := map[string]string{asoannotations.ReconcilePolicy: string(asoannotations.ReconcilePolicySkip)}
+		Expect(reconciler(c, userPolicy).Reconcile(ctx)).To(Succeed())
+		Expect(managerOf(get(), `"f:`+asoannotations.ReconcilePolicy+`"`)).To(ConsistOf(resourceFieldManager))
+
+		// The skip policy is owned by resourceFieldManager as after a pause by an earlier CAPZ version, so CAPZ can't
+		// tell who set it.
+		policy := recordPolicyOnDelete(c, func(cl client.Client) error {
+			return NewResourceReconciler(cl, nil, owner, &FakeWatcher{}).Reconcile(ctx)
+		})
+		Expect(policy).To(Equal(string(asoannotations.ReconcilePolicySkip)), "ASO must keep the Azure resource the user asked to skip")
+	})
+
+	It("keeps a skip policy when the desired spec isn't known", func() {
+		Expect(reconciler(c, map[string]string{asoannotations.ReconcilePolicy: string(asoannotations.ReconcilePolicySkip)}).Reconcile(ctx)).To(Succeed())
+
+		policy := recordPolicyOnDelete(c, func(cl client.Client) error {
+			return NewResourceReconciler(cl, nil, owner, &FakeWatcher{}).Delete(ctx)
+		})
+		Expect(policy).To(Equal(string(asoannotations.ReconcilePolicySkip)))
+	})
+
 	It("reports a reconcile policy set by another field manager instead of taking it over", func() {
 		createResource()
 		cm := get()
@@ -202,16 +245,27 @@ func interceptedClient(c client.Client, beforeApply func(context.Context)) clien
 // deleteAndRecordPolicy deletes the resources of reconciler with the desired annotations, and returns the ASO
 // reconcile policy the resource had when CAPZ deleted it.
 func deleteAndRecordPolicy(ctx context.Context, c client.Client, reconciler func(client.Client, map[string]string) *ResourceReconciler, annotations map[string]string) string {
+	return recordPolicyOnDelete(c, func(cl client.Client) error {
+		return reconciler(cl, annotations).Delete(ctx)
+	})
+}
+
+// recordPolicyOnDelete runs action with a client that records the ASO reconcile policy a resource has when it's
+// deleted, and returns that policy. It fails if action doesn't delete a resource.
+func recordPolicyOnDelete(c client.Client, action func(client.Client) error) string {
 	var policy string
+	deleted := false
 	cl := interceptor.NewClient(withWatch{c}, interceptor.Funcs{
 		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			current := &corev1.ConfigMap{}
 			Expect(cl.Get(ctx, client.ObjectKeyFromObject(obj), current)).To(Succeed())
 			policy = current.Annotations[asoannotations.ReconcilePolicy]
+			deleted = true
 			return cl.Delete(ctx, obj, opts...)
 		},
 	})
-	Expect(reconciler(cl, annotations).Delete(ctx)).To(Succeed())
+	Expect(action(cl)).To(Succeed())
+	Expect(deleted).To(BeTrue(), "the resource wasn't deleted")
 	return policy
 }
 
