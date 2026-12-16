@@ -1027,3 +1027,81 @@ func newDefaultInstances() []armcompute.VirtualMachineScaleSetVM {
 		},
 	}
 }
+
+func TestValidateUltraDiskSupport(t *testing.T) {
+	ultraSKU := armcompute.ResourceSKU{
+		Name:         ptr.To("VM_SIZE_ULTRA_12"),
+		ResourceType: ptr.To(string(resourceskus.VirtualMachines)),
+		Kind:         ptr.To(string(resourceskus.VirtualMachines)),
+		Locations:    []*string{ptr.To("test-location")},
+		LocationInfo: []*armcompute.ResourceSKULocationInfo{
+			{
+				Location: ptr.To("test-location"),
+				Zones:    []*string{ptr.To("1"), ptr.To("2"), ptr.To("3")},
+				ZoneDetails: []*armcompute.ResourceSKUZoneDetails{
+					{
+						Capabilities: []*armcompute.ResourceSKUCapabilities{
+							{
+								Name:  ptr.To(resourceskus.UltraSSDAvailable),
+								Value: ptr.To("True"),
+							},
+						},
+						Name: []*string{ptr.To("1"), ptr.To("2")},
+					},
+				},
+			},
+		},
+	}
+	skus := []armcompute.ResourceSKU{ultraSKU}
+
+	testcases := []struct {
+		name           string
+		failureDomains []string
+		expectedError  string
+	}{
+		{
+			name:           "ultra disk available in every requested failure domain",
+			failureDomains: []string{"1", "2"},
+		},
+		{
+			name:           "ultra disk not available in a requested failure domain",
+			failureDomains: []string{"1", "3"},
+			expectedError:  "vm size VM_SIZE_ULTRA_12 does not support ultra disks in location test-location",
+		},
+		{
+			name:          "no failure domains requested and ultra disk not available in every zone of the location",
+			expectedError: "vm size VM_SIZE_ULTRA_12 does not support ultra disks in location test-location",
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			s := &Service{
+				resourceSKUCache: resourceskus.NewStaticCache(skus, "test-location"),
+			}
+			spec := &ScaleSetSpec{
+				Size:           "VM_SIZE_ULTRA_12",
+				Location:       "test-location",
+				FailureDomains: tc.failureDomains,
+				DataDisks: []infrav1.DataDisk{
+					{
+						NameSuffix: "ultra",
+						ManagedDisk: &infrav1.ManagedDiskParameters{
+							StorageAccountType: string(armcompute.StorageAccountTypesUltraSSDLRS),
+						},
+					},
+				},
+			}
+
+			err := s.validateUltraDiskSupport(t.Context(), resourceskus.SKU(ultraSKU), spec)
+			if tc.expectedError != "" {
+				g.Expect(err).To(HaveOccurred())
+				g.Expect(err.Error()).To(ContainSubstring(tc.expectedError))
+			} else {
+				g.Expect(err).NotTo(HaveOccurred())
+			}
+		})
+	}
+}
