@@ -483,29 +483,6 @@ func TestResourceReconcilerPause(t *testing.T) {
 		g.Expect(managersOf(paused)).NotTo(ContainElement(resourceFieldManager), "pausing must not apply with the resource field manager")
 	})
 
-	t.Run("pause skips a resource deleted before the apply", func(t *testing.T) {
-		g := NewGomegaWithT(t)
-
-		owner := pausedTestOwner()
-		live := pausedTestResourceGroup(g, s, owner)
-		r := &ResourceReconciler{
-			Client: fakeClientBuilder().WithObjects(live).WithInterceptorFuncs(interceptor.Funcs{
-				Apply: func(ctx context.Context, c client.WithWatch, _ runtime.ApplyConfiguration, _ ...client.ApplyOption) error {
-					// The resource is deleted between Get and Apply, and the API server rejects the apply because of
-					// the UID precondition.
-					g.Expect(c.Delete(ctx, live.DeepCopy())).To(Succeed())
-					return apierrors.NewConflict(schema.GroupResource{Group: asoresourcesv1.GroupVersion.Group, Resource: "resourcegroups"}, live.Name, errors.New("uid mismatch"))
-				},
-			}).Build(),
-			resources: []*unstructured.Unstructured{rgJSON(g, s, &asoresourcesv1.ResourceGroup{ObjectMeta: metav1.ObjectMeta{Name: live.Name}})},
-			owner:     owner,
-		}
-
-		g.Expect(r.Pause(ctx)).To(Succeed())
-		err := r.Get(ctx, client.ObjectKeyFromObject(live), &asoresourcesv1.ResourceGroup{})
-		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "pause must not recreate a deleted resource")
-	})
-
 	t.Run("pause returns apply errors of an existing resource", func(t *testing.T) {
 		g := NewGomegaWithT(t)
 

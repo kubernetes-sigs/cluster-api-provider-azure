@@ -63,6 +63,10 @@ type ResourceReconciler struct {
 	resources []*unstructured.Unstructured
 	owner     resourceStatusObject
 	watcher   watcher
+
+	// userReconcilePolicies are the resources, by resourceKey, whose desired spec sets the ASO reconcile policy. Delete
+	// records them before it drops the desired resources, so that it keeps a reconcile policy the user asked for.
+	userReconcilePolicies sets.Set[string]
 }
 
 // NewResourceReconciler returns a ResourceReconciler that manages the given ASO resources on behalf of owner and
@@ -101,6 +105,12 @@ func (r *ResourceReconciler) Delete(ctx context.Context) error {
 
 	// Delete is a special case of a normal reconciliation which is equivalent to all resources from spec
 	// being deleted.
+	r.userReconcilePolicies = sets.New[string]()
+	for _, spec := range r.resources {
+		if _, ok := spec.GetAnnotations()[asoannotations.ReconcilePolicy]; ok {
+			r.userReconcilePolicies.Insert(resourceKey(spec.GroupVersionKind().GroupKind(), spec.GetName()))
+		}
+	}
 	r.resources = nil
 	return r.reconcile(ctx)
 }
@@ -140,6 +150,9 @@ func (r *ResourceReconciler) Pause(ctx context.Context) error {
 			log.V(4).Info("resource is not controlled by this owner, not pausing it")
 			continue
 		}
+		if policy, ok := existing.GetAnnotations()[asoannotations.ReconcilePolicy]; ok && policy != string(asoannotations.ReconcilePolicySkip) {
+			return reconcile.TerminalError(conflictingPolicyError(existing, policy))
+		}
 
 		log.V(4).Info("pausing resource")
 		if err := r.applyPausePolicy(ctx, existing, true); err != nil {
@@ -165,7 +178,21 @@ func (r *ResourceReconciler) applyPausePolicy(ctx context.Context, live *metav1.
 	if apierrors.IsNotFound(getErr) || (getErr == nil && current.GetUID() != live.GetUID()) {
 		return nil
 	}
+	if pause && apierrors.IsConflict(err) && getErr == nil {
+		// Another field manager set a different reconcile policy between the Get and the Apply. CAPZ doesn't take the
+		// annotation over: it reports the conflict, as mutators.Pause does for a policy in the desired spec.
+		if policy, ok := current.GetAnnotations()[asoannotations.ReconcilePolicy]; ok && policy != string(asoannotations.ReconcilePolicySkip) {
+			return reconcile.TerminalError(conflictingPolicyError(current, policy))
+		}
+	}
 	return err
+}
+
+// conflictingPolicyError reports a resource that can't be paused because something other than CAPZ set a different
+// ASO reconcile policy on it.
+func conflictingPolicyError(obj *metav1.PartialObjectMetadata, policy string) error {
+	return fmt.Errorf("can't pause %s %s/%s: its %s annotation is %q, set outside of CAPZ; remove it or set it to %q",
+		obj.GroupVersionKind().Kind, obj.GetNamespace(), obj.GetName(), asoannotations.ReconcilePolicy, policy, asoannotations.ReconcilePolicySkip)
 }
 
 // pausePolicy returns the apply configuration of pauseFieldManager for the live resource: its identity, its UID as a
@@ -184,8 +211,16 @@ func pausePolicy(live *metav1.PartialObjectMetadata, pause bool) *unstructured.U
 
 // isPausedByCAPZ reports whether pauseFieldManager owns the ASO reconcile policy annotation of the resource.
 func isPausedByCAPZ(obj metav1.Object) bool {
+	return ownsReconcilePolicy(obj, pauseFieldManager)
+}
+
+// ownsReconcilePolicy reports whether manager applied the ASO reconcile policy annotation of the resource. It reads
+// managedFields, so it requires the manager's cache to keep them: with a cache transform such as
+// cache.TransformStripManagedFields() it always returns false, and CAPZ would leave its skip policy in place on resume
+// and before deletion.
+func ownsReconcilePolicy(obj metav1.Object, manager string) bool {
 	for _, mf := range obj.GetManagedFields() {
-		if mf.Manager != pauseFieldManager || mf.Operation != metav1.ManagedFieldsOperationApply || mf.FieldsV1 == nil {
+		if mf.Manager != manager || mf.Operation != metav1.ManagedFieldsOperationApply || mf.FieldsV1 == nil {
 			continue
 		}
 		var fields struct {
@@ -201,6 +236,31 @@ func isPausedByCAPZ(obj metav1.Object) bool {
 		}
 	}
 	return false
+}
+
+// removeLegacyPausePolicy removes the ASO skip reconcile policy that CAPZ versions before pauseFieldManager applied
+// with resourceFieldManager to pause a resource, so ASO deletes the Azure resource when CAPZ deletes the ASO resource.
+// It keeps the policy when the desired spec of the resource set it.
+func (r *ResourceReconciler) removeLegacyPausePolicy(ctx context.Context, obj *metav1.PartialObjectMetadata) error {
+	if obj.GetAnnotations()[asoannotations.ReconcilePolicy] != string(asoannotations.ReconcilePolicySkip) ||
+		!ownsReconcilePolicy(obj, resourceFieldManager) ||
+		r.userReconcilePolicies.Has(resourceKey(obj.GroupVersionKind().GroupKind(), obj.GetName())) {
+		return nil
+	}
+	_, log, done := tele.StartSpanWithLogger(ctx, "controllers.ResourceReconciler.removeLegacyPausePolicy")
+	defer done()
+	log.V(4).Info("removing the skip reconcile policy of an earlier pause before deleting the resource", "resource", klog.KObj(obj), "resourceKind", obj.Kind)
+
+	base := obj.DeepCopy()
+	anns := obj.GetAnnotations()
+	delete(anns, asoannotations.ReconcilePolicy)
+	obj.SetAnnotations(anns)
+	err := r.Patch(ctx, obj, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+	return client.IgnoreNotFound(err)
+}
+
+func resourceKey(gk schema.GroupKind, name string) string {
+	return gk.String() + "/" + name
 }
 
 func (r *ResourceReconciler) reconcile(ctx context.Context) error {
@@ -276,6 +336,9 @@ func (r *ResourceReconciler) reconcile(ctx context.Context) error {
 	}
 
 	for _, obj := range toBeDeletedResources {
+		if err := r.removeLegacyPausePolicy(ctx, obj); err != nil {
+			return fmt.Errorf("failed to resume %s %s/%s before deleting it: %w", obj.GroupVersionKind(), obj.Namespace, obj.Name, err)
+		}
 		newStatus, err := r.deleteResource(ctx, obj)
 		if err != nil {
 			return fmt.Errorf("failed to delete %s %s/%s: %w", obj.GroupVersionKind(), obj.Namespace, obj.Name, err)
