@@ -22,14 +22,15 @@ import (
 	"testing"
 
 	asoredhatopenshiftv2026 "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview"
-	asoredhatopenshiftv1hub "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview/storage"
 	asoconditions "github.com/Azure/azure-service-operator/v2/pkg/genruntime/conditions"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -37,6 +38,7 @@ import (
 	"sigs.k8s.io/cluster-api/util/secret"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"sigs.k8s.io/cluster-api-provider-azure/azure/scope"
@@ -92,36 +94,41 @@ clusters:
 kind: Config`
 )
 
+const (
+	testAROAPIVersion    = "redhatopenshift.azure.com/v20260901preview"
+	testExternalAuthName = "test-external-auth"
+)
+
 func aroControlPlaneTestScheme() *runtime.Scheme {
 	scheme := runtime.NewScheme()
 	_ = clusterv1.AddToScheme(scheme)
 	_ = infrav1beta2.AddToScheme(scheme)
 	_ = cplane.AddToScheme(scheme)
 	_ = corev1.AddToScheme(scheme)
-	_ = asoredhatopenshiftv1hub.AddToScheme(scheme)
 	_ = asoredhatopenshiftv2026.AddToScheme(scheme)
 	return scheme
 }
 
 // hcpOpenShiftClusterResource returns the JSON of an HcpOpenShiftCluster for AROControlPlane.spec.resources.
-func hcpOpenShiftClusterResource(operatorSpec string) runtime.RawExtension {
-	spec := `"location": "eastus", "properties": {"version": {"id": "4.21"}}`
-	if operatorSpec != "" {
-		spec += `, "operatorSpec": ` + operatorSpec
-	}
+func hcpOpenShiftClusterResource() runtime.RawExtension {
 	return runtime.RawExtension{Raw: []byte(`{
-		"apiVersion": "redhatopenshift.azure.com/v20260901preview",
+		"apiVersion": "` + testAROAPIVersion + `",
 		"kind": "HcpOpenShiftCluster",
 		"metadata": {"name": "` + testHcpClusterName + `"},
-		"spec": {` + spec + `}
+		"spec": {"location": "eastus", "properties": {"version": {"id": "4.21"}}}
 	}`)}
+}
+
+// externalAuthResource returns the JSON of an HcpOpenShiftClustersExternalAuth for AROControlPlane.spec.resources.
+func externalAuthResource(name string) runtime.RawExtension {
+	return runtime.RawExtension{Raw: []byte(`{"apiVersion": "` + testAROAPIVersion + `", "kind": "HcpOpenShiftClustersExternalAuth", "metadata": {"name": "` + name + `"}}`)}
 }
 
 // hcpOpenShiftClusterUnstructured returns the HcpOpenShiftCluster as the mutators leave it, with the given
 // spec.operatorSpec.secrets.
 func hcpOpenShiftClusterUnstructured(secrets map[string]interface{}) *unstructured.Unstructured {
 	u := &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "redhatopenshift.azure.com/v20260901preview",
+		"apiVersion": testAROAPIVersion,
 		"kind":       scope.HcpClusterKindName,
 		"metadata":   map[string]interface{}{"name": testHcpClusterName},
 		"spec":       map[string]interface{}{},
@@ -143,18 +150,87 @@ func kubeconfigSourceSecret(name, key, kubeconfig string) *corev1.Secret {
 	}
 }
 
-func readyHcpOpenShiftCluster() *asoredhatopenshiftv1hub.HcpOpenShiftCluster {
-	return &asoredhatopenshiftv1hub.HcpOpenShiftCluster{
-		ObjectMeta: metav1.ObjectMeta{Name: testHcpClusterName, Namespace: "default"},
-		Status: asoredhatopenshiftv1hub.HcpOpenShiftCluster_STATUS{
-			Conditions: []asoconditions.Condition{{Type: asoconditions.ConditionTypeReady, Status: metav1.ConditionTrue}},
-		},
+// asoReady returns an ASO Ready condition observed at observedGeneration.
+func asoReady(status metav1.ConditionStatus, observedGeneration int64, severity asoconditions.ConditionSeverity, reason, message string) map[string]interface{} {
+	return map[string]interface{}{
+		"type":               asoconditions.ConditionTypeReady,
+		"status":             string(status),
+		"observedGeneration": observedGeneration,
+		"severity":           string(severity),
+		"reason":             reason,
+		"message":            message,
 	}
+}
+
+// liveASOResource returns a live ASO resource of the given kind at generation 1 with the given status conditions.
+func liveASOResource(kind, name string, spec map[string]interface{}, statusConditions ...map[string]interface{}) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": testAROAPIVersion,
+		"kind":       kind,
+		"metadata":   map[string]interface{}{"name": name, "namespace": "default", "generation": int64(1)},
+		"spec":       spec,
+	}}
+	if len(statusConditions) > 0 {
+		list := make([]interface{}, 0, len(statusConditions))
+		for _, c := range statusConditions {
+			list = append(list, c)
+		}
+		u.Object["status"] = map[string]interface{}{"conditions": list}
+	}
+	return u
+}
+
+func readyHcpOpenShiftCluster() *unstructured.Unstructured {
+	return liveASOResource(scope.HcpClusterKindName, testHcpClusterName, map[string]interface{}{},
+		asoReady(metav1.ConditionTrue, 1, "", "", ""))
+}
+
+// nodePool returns an HcpOpenShiftClustersNodePool of the HcpOpenShiftCluster owner.
+func nodePool(name, owner string, ready bool) *unstructured.Unstructured {
+	status := metav1.ConditionFalse
+	if ready {
+		status = metav1.ConditionTrue
+	}
+	return liveASOResource("HcpOpenShiftClustersNodePool", name, map[string]interface{}{"owner": map[string]interface{}{"name": owner}},
+		asoReady(status, 1, "", "", ""))
+}
+
+func externalAuth(name string, statusConditions ...map[string]interface{}) *unstructured.Unstructured {
+	return liveASOResource(hcpOpenShiftClustersExternalAuthKind, name, map[string]interface{}{"owner": map[string]interface{}{"name": testHcpClusterName}}, statusConditions...)
+}
+
+func testAROCluster(resourcesReady *metav1.ConditionStatus, resources ...runtime.RawExtension) *infrav1beta2.AROCluster {
+	aroCluster := &infrav1beta2.AROCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-arocluster", Namespace: "default"},
+		Spec:       infrav1beta2.AROClusterSpec{Resources: resources},
+	}
+	if resourcesReady != nil {
+		aroCluster.Status.Conditions = []metav1.Condition{{Type: infrav1beta2.ResourcesReadyCondition, Status: *resourcesReady, Reason: "Test", Message: "infrastructure message"}}
+	}
+	return aroCluster
+}
+
+var testResourceGroupResource = runtime.RawExtension{Raw: []byte(`{"apiVersion":"resources.azure.com/v1api20200601","kind":"ResourceGroup","metadata":{"name":"rg"}}`)}
+
+// aroControlPlaneTest describes the objects of a service test.
+type aroControlPlaneTest struct {
+	// resources is spec.resources of the AROControlPlane; an HcpOpenShiftCluster when nil.
+	resources []runtime.RawExtension
+	// aroCluster is the AROCluster; one with ready infrastructure when nil, none when noAROCluster is set.
+	aroCluster   *infrav1beta2.AROCluster
+	noAROCluster bool
+	objs         []client.Object
+	funcs        *interceptor.Funcs
 }
 
 // newTestAROControlPlaneScope returns a scope for an AROControlPlane whose AROCluster infrastructure is ready and
 // whose spec.resources holds an HcpOpenShiftCluster, and a fake client with those objects and objs.
 func newTestAROControlPlaneScope(t *testing.T, objs ...client.Object) (*scope.AROControlPlaneScope, client.Client) {
+	t.Helper()
+	return aroControlPlaneTest{objs: objs}.scope(t)
+}
+
+func (tc aroControlPlaneTest) scope(t *testing.T) (*scope.AROControlPlaneScope, client.Client) {
 	t.Helper()
 
 	cluster := &clusterv1.Cluster{
@@ -168,28 +244,32 @@ func newTestAROControlPlaneScope(t *testing.T, objs ...client.Object) (*scope.AR
 			},
 		},
 	}
+	resources := tc.resources
+	if resources == nil {
+		resources = []runtime.RawExtension{hcpOpenShiftClusterResource()}
+	}
 	controlPlane := &cplane.AROControlPlane{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-cp", Namespace: "default", UID: "test-cp-uid"},
 		Spec: cplane.AROControlPlaneSpec{
 			SubscriptionID:   "12345678-1234-1234-1234-123456789012",
 			AzureEnvironment: "AzurePublicCloud",
-			Resources:        []runtime.RawExtension{hcpOpenShiftClusterResource("")},
+			Resources:        resources,
 		},
 	}
-	aroCluster := &infrav1beta2.AROCluster{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-arocluster", Namespace: "default"},
-		Spec: infrav1beta2.AROClusterSpec{
-			Resources: []runtime.RawExtension{{Raw: []byte(`{"apiVersion":"resources.azure.com/v1api20200601","kind":"ResourceGroup","metadata":{"name":"rg"}}`)}},
-		},
-		Status: infrav1beta2.AROClusterStatus{
-			Conditions: []metav1.Condition{{Type: infrav1beta2.ResourcesReadyCondition, Status: metav1.ConditionTrue, Reason: "InfrastructureReady"}},
-		},
+	objs := append([]client.Object{cluster, controlPlane}, tc.objs...)
+	if !tc.noAROCluster {
+		aroCluster := tc.aroCluster
+		if aroCluster == nil {
+			aroCluster = testAROCluster(ptr.To(metav1.ConditionTrue), testResourceGroupResource)
+		}
+		objs = append(objs, aroCluster)
 	}
 
-	fakeClient := fake.NewClientBuilder().
-		WithScheme(aroControlPlaneTestScheme()).
-		WithObjects(append([]client.Object{cluster, controlPlane, aroCluster}, objs...)...).
-		Build()
+	builder := fake.NewClientBuilder().WithScheme(aroControlPlaneTestScheme()).WithObjects(objs...)
+	if tc.funcs != nil {
+		builder = builder.WithInterceptorFuncs(*tc.funcs)
+	}
+	fakeClient := builder.Build()
 
 	aroScope, err := scope.NewAROControlPlaneScope(scope.AROControlPlaneScopeParams{
 		Client:       fakeClient,
@@ -202,7 +282,8 @@ func newTestAROControlPlaneScope(t *testing.T, objs ...client.Object) (*scope.AR
 
 func newTestAROControlPlaneService(aroScope *scope.AROControlPlaneScope, mock *mockResourceReconciler) *aroControlPlaneService {
 	service := newAROControlPlaneService(aroScope)
-	service.newResourceReconciler = func(*cplane.AROControlPlane, []*unstructured.Unstructured) resourceReconciler {
+	service.newResourceReconciler = func(_ *cplane.AROControlPlane, resources []*unstructured.Unstructured) resourceReconciler {
+		mock.resources = resources
 		return mock
 	}
 	return service
@@ -227,6 +308,84 @@ func TestNewAROControlPlaneService(t *testing.T) {
 	g.Expect(service.Delete).NotTo(BeNil())
 }
 
+func TestAROControlPlaneService_ValidatedResources(t *testing.T) {
+	identity := runtime.RawExtension{Raw: []byte(`{"apiVersion":"managedidentity.azure.com/v1api20230131","kind":"UserAssignedIdentity","metadata":{"name":"identity"}}`)}
+	otherNamespace := runtime.RawExtension{Raw: []byte(`{"apiVersion":"` + testAROAPIVersion + `","kind":"HcpOpenShiftCluster","metadata":{"name":"hcp","namespace":"other"}}`)}
+	sameNamespace := runtime.RawExtension{Raw: []byte(`{"apiVersion":"` + testAROAPIVersion + `","kind":"HcpOpenShiftCluster","metadata":{"name":"hcp","namespace":"default"}}`)}
+
+	testcases := []struct {
+		name      string
+		resources []runtime.RawExtension
+		wantErr   string
+	}{
+		{name: "HcpOpenShiftCluster and ExternalAuth", resources: []runtime.RawExtension{hcpOpenShiftClusterResource(), externalAuthResource(testExternalAuthName)}},
+		{name: "explicit own namespace", resources: []runtime.RawExtension{sameNamespace}},
+		{name: "unsupported kind", resources: []runtime.RawExtension{hcpOpenShiftClusterResource(), identity}, wantErr: "spec.resources[1] is a UserAssignedIdentity.managedidentity.azure.com"},
+		{name: "other namespace", resources: []runtime.RawExtension{otherNamespace}, wantErr: `must be in namespace "default", not "other"`},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, pause := range []bool{false, true} {
+				g := NewWithT(t)
+				aroScope, _ := aroControlPlaneTest{resources: tc.resources}.scope(t)
+				mock := &mockResourceReconciler{}
+				service := newTestAROControlPlaneService(aroScope, mock)
+
+				var err error
+				if pause {
+					err = service.Pause(t.Context())
+				} else {
+					err = service.Reconcile(t.Context())
+				}
+				if tc.wantErr == "" {
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(conditions.IsTrue(aroScope.ControlPlane, cplane.AROControlPlaneValidCondition)).To(BeTrue())
+					continue
+				}
+				g.Expect(errors.Is(err, reconcile.TerminalError(nil))).To(BeTrue(), "expected a terminal error, got %v", err)
+				g.Expect(errors.Is(err, errUnsupportedControlPlaneResource)).To(BeTrue())
+				g.Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
+				g.Expect(conditions.IsFalse(aroScope.ControlPlane, cplane.AROControlPlaneValidCondition)).To(BeTrue())
+				g.Expect(mock.reconciled+mock.paused).To(BeZero(), "invalid resources must not be applied or paused")
+			}
+		})
+	}
+}
+
+func TestAROControlPlaneService_Infrastructure(t *testing.T) {
+	testcases := []struct {
+		name        string
+		test        aroControlPlaneTest
+		expectReady bool
+		wantMessage string
+	}{
+		{name: "missing AROCluster", test: aroControlPlaneTest{noAROCluster: true}, wantMessage: "AROCluster test-arocluster doesn't exist"},
+		{name: "AROCluster without resources", test: aroControlPlaneTest{aroCluster: testAROCluster(nil)}, expectReady: true},
+		{name: "AROCluster without ResourcesReady", test: aroControlPlaneTest{aroCluster: testAROCluster(nil, testResourceGroupResource)}, wantMessage: "doesn't report ResourcesReady yet"},
+		{name: "AROCluster infrastructure not ready", test: aroControlPlaneTest{aroCluster: testAROCluster(ptr.To(metav1.ConditionFalse), testResourceGroupResource)}, wantMessage: "infrastructure isn't ready: infrastructure message"},
+		{name: "AROCluster infrastructure ready", test: aroControlPlaneTest{}, expectReady: true},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			aroScope, _ := tc.test.scope(t)
+			mock := &mockResourceReconciler{}
+			service := newTestAROControlPlaneService(aroScope, mock)
+
+			g.Expect(service.Reconcile(t.Context())).To(Succeed())
+			g.Expect(service.infrastructureReady).To(Equal(tc.expectReady))
+			g.Expect(service.infrastructureMessage).To(ContainSubstring(tc.wantMessage))
+			if tc.expectReady {
+				g.Expect(mock.reconciled).To(Equal(1))
+				return
+			}
+			g.Expect(mock.reconciled).To(BeZero(), "the resources must not be applied before the infrastructure is ready")
+			g.Expect(service.hcpClusterReady).To(BeFalse())
+			g.Expect(service.kubeconfigReady).To(BeFalse())
+		})
+	}
+}
+
 func TestAROControlPlaneService_Reconcile(t *testing.T) {
 	t.Run("resource reconcile error", func(t *testing.T) {
 		g := NewWithT(t)
@@ -243,8 +402,29 @@ func TestAROControlPlaneService_Reconcile(t *testing.T) {
 		service := newTestAROControlPlaneService(aroScope, &mockResourceReconciler{})
 
 		g.Expect(service.Reconcile(t.Context())).To(Succeed())
+		g.Expect(service.hcpClusterReady).To(BeFalse())
 		g.Expect(service.kubeconfigReady).To(BeFalse())
-		g.Expect(conditions.IsFalse(aroScope.ControlPlane, cplane.HcpClusterReadyCondition)).To(BeTrue())
+		condition := conditions.Get(aroScope.ControlPlane, cplane.HcpClusterReadyCondition)
+		g.Expect(condition).NotTo(BeNil())
+		g.Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+		g.Expect(condition.Reason).To(Equal(hcpOpenShiftClusterNotFoundReason))
+	})
+
+	t.Run("missing HcpOpenShiftCluster API is an error", func(t *testing.T) {
+		g := NewWithT(t)
+		aroScope, _ := aroControlPlaneTest{funcs: &interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if obj.GetObjectKind().GroupVersionKind().Kind == scope.HcpClusterKindName {
+					return &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: aroHCPGroup, Kind: scope.HcpClusterKindName}}
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}}.scope(t)
+		service := newTestAROControlPlaneService(aroScope, &mockResourceReconciler{})
+
+		err := service.Reconcile(t.Context())
+		g.Expect(meta.IsNoMatchError(err)).To(BeTrue(), "expected a NoKindMatchError, got %v", err)
+		g.Expect(conditions.Get(aroScope.ControlPlane, cplane.HcpClusterReadyCondition)).To(BeNil())
 	})
 
 	t.Run("HcpOpenShiftCluster ready, waiting for ASO to write the credentials", func(t *testing.T) {
@@ -254,6 +434,7 @@ func TestAROControlPlaneService_Reconcile(t *testing.T) {
 
 		g.Expect(service.Reconcile(t.Context())).To(Succeed())
 		g.Expect(conditions.IsTrue(aroScope.ControlPlane, cplane.HcpClusterReadyCondition)).To(BeTrue())
+		g.Expect(service.hcpClusterReady).To(BeTrue())
 		g.Expect(service.kubeconfigReady).To(BeFalse())
 	})
 
@@ -277,6 +458,209 @@ func TestAROControlPlaneService_Reconcile(t *testing.T) {
 		g.Expect(service.Reconcile(t.Context())).To(MatchError(ContainSubstring("failed to reconcile kubeconfig")))
 		g.Expect(service.kubeconfigReady).To(BeFalse())
 	})
+}
+
+func TestAROControlPlaneService_HcpOpenShiftClusterStatus(t *testing.T) {
+	t.Run("copies the status to the control plane", func(t *testing.T) {
+		g := NewWithT(t)
+		hcp := readyHcpOpenShiftCluster()
+		status := hcp.Object["status"].(map[string]interface{})
+		status["id"] = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.RedHatOpenShift/hcpOpenShiftClusters/test-hcp"
+		status["properties"] = map[string]interface{}{
+			"console": map[string]interface{}{"url": "https://console.example.com"},
+			"api":     map[string]interface{}{"url": "https://api.example.com:443"},
+			"version": map[string]interface{}{"id": "4.21.3"},
+		}
+		aroScope, _ := newTestAROControlPlaneScope(t, hcp)
+
+		g.Expect(newTestAROControlPlaneService(aroScope, &mockResourceReconciler{}).Reconcile(t.Context())).To(Succeed())
+		g.Expect(aroScope.ControlPlane.Status.ID).To(Equal(status["id"]))
+		g.Expect(aroScope.ControlPlane.Status.ConsoleURL).To(Equal("https://console.example.com"))
+		g.Expect(aroScope.ControlPlane.Status.APIURL).To(Equal("https://api.example.com:443"))
+		g.Expect(aroScope.ControlPlane.Status.Version).To(Equal("4.21.3"))
+	})
+
+	testcases := []struct {
+		name          string
+		condition     map[string]interface{}
+		expectReady   bool
+		expectReason  string
+		expectMessage string
+	}{
+		{name: "ready", condition: asoReady(metav1.ConditionTrue, 1, "", "", ""), expectReady: true, expectReason: scope.ProvisioningStateSucceeded},
+		{name: "ready for a previous generation", condition: asoReady(metav1.ConditionTrue, 0, "", "", ""), expectReason: staleConditionReason, expectMessage: "waiting for ASO to reconcile generation 1"},
+		{name: "not ready with a warning", condition: asoReady(metav1.ConditionFalse, 1, asoconditions.ConditionSeverityWarning, "Reconciling", "still provisioning"), expectReason: "Reconciling", expectMessage: "[Warning] still provisioning"},
+		{name: "not ready with an error", condition: asoReady(metav1.ConditionFalse, 1, asoconditions.ConditionSeverityError, "BadRequest", "invalid version"), expectReason: "BadRequest", expectMessage: "[Error] invalid version"},
+		{name: "not ready without details", condition: asoReady(metav1.ConditionFalse, 1, asoconditions.ConditionSeverityInfo, "", ""), expectReason: provisioningReason, expectMessage: "HcpOpenShiftCluster is not yet ready"},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			aroScope, _ := newTestAROControlPlaneScope(t, liveASOResource(scope.HcpClusterKindName, testHcpClusterName, map[string]interface{}{}, tc.condition))
+			service := newTestAROControlPlaneService(aroScope, &mockResourceReconciler{})
+
+			g.Expect(service.Reconcile(t.Context())).To(Succeed())
+			g.Expect(service.hcpClusterReady).To(Equal(tc.expectReady))
+			condition := conditions.Get(aroScope.ControlPlane, cplane.HcpClusterReadyCondition)
+			g.Expect(condition).NotTo(BeNil())
+			expectedStatus := metav1.ConditionFalse
+			if tc.expectReady {
+				expectedStatus = metav1.ConditionTrue
+			}
+			g.Expect(condition.Status).To(Equal(expectedStatus))
+			g.Expect(condition.Reason).To(Equal(tc.expectReason))
+			g.Expect(condition.Message).To(ContainSubstring(tc.expectMessage))
+		})
+	}
+}
+
+func TestAROControlPlaneService_ExternalAuthDeferral(t *testing.T) {
+	withExternalAuth := []runtime.RawExtension{hcpOpenShiftClusterResource(), externalAuthResource(testExternalAuthName)}
+	appliedKinds := func(mock *mockResourceReconciler) []string {
+		var kinds []string
+		for _, u := range mock.resources {
+			kinds = append(kinds, u.GetKind())
+		}
+		return kinds
+	}
+
+	t.Run("waits for a ready node pool of its own HcpOpenShiftCluster", func(t *testing.T) {
+		g := NewWithT(t)
+		// Cluster B (test-hcp) has no ready node pool, while cluster A in the same namespace has one.
+		aroScope, c := aroControlPlaneTest{resources: withExternalAuth, objs: []client.Object{
+			readyHcpOpenShiftCluster(),
+			nodePool("cluster-a-pool", "cluster-a", true),
+			nodePool("test-hcp-pool", testHcpClusterName, false),
+		}}.scope(t)
+		mock := &mockResourceReconciler{}
+		service := newTestAROControlPlaneService(aroScope, mock)
+
+		g.Expect(service.Reconcile(t.Context())).To(Succeed())
+		g.Expect(appliedKinds(mock)).To(Equal([]string{scope.HcpClusterKindName}), "another cluster's node pool must not unblock the ExternalAuth")
+		condition := conditions.Get(aroScope.ControlPlane, cplane.ExternalAuthReadyCondition)
+		g.Expect(condition).NotTo(BeNil())
+		g.Expect(condition.Reason).To(Equal(waitingForNodePoolReason))
+
+		// B's own node pool becomes ready.
+		pool := nodePool("test-hcp-pool", testHcpClusterName, false)
+		g.Expect(c.Get(t.Context(), client.ObjectKeyFromObject(pool), pool)).To(Succeed())
+		g.Expect(unstructured.SetNestedSlice(pool.Object, []interface{}{asoReady(metav1.ConditionTrue, 1, "", "", "")}, "status", "conditions")).To(Succeed())
+		g.Expect(c.Update(t.Context(), pool)).To(Succeed())
+
+		g.Expect(service.Reconcile(t.Context())).To(Succeed())
+		g.Expect(appliedKinds(mock)).To(Equal([]string{scope.HcpClusterKindName, hcpOpenShiftClustersExternalAuthKind}))
+	})
+
+	t.Run("keeps an existing ExternalAuth without a ready node pool", func(t *testing.T) {
+		g := NewWithT(t)
+		aroScope, _ := aroControlPlaneTest{resources: withExternalAuth, objs: []client.Object{
+			readyHcpOpenShiftCluster(),
+			externalAuth(testExternalAuthName, asoReady(metav1.ConditionTrue, 1, "", "", "")),
+		}}.scope(t)
+		mock := &mockResourceReconciler{}
+
+		g.Expect(newTestAROControlPlaneService(aroScope, mock).Reconcile(t.Context())).To(Succeed())
+		g.Expect(appliedKinds(mock)).To(Equal([]string{scope.HcpClusterKindName, hcpOpenShiftClustersExternalAuthKind}), "an existing ExternalAuth must not be deleted")
+		g.Expect(conditions.IsTrue(aroScope.ControlPlane, cplane.ExternalAuthReadyCondition)).To(BeTrue())
+	})
+
+	t.Run("aborts on an error reading an existing ExternalAuth", func(t *testing.T) {
+		g := NewWithT(t)
+		aroScope, _ := aroControlPlaneTest{resources: withExternalAuth, objs: []client.Object{readyHcpOpenShiftCluster()}, funcs: &interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if obj.GetObjectKind().GroupVersionKind().Kind == hcpOpenShiftClustersExternalAuthKind {
+					return apierrors.NewServiceUnavailable("unavailable")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}}.scope(t)
+		mock := &mockResourceReconciler{}
+
+		g.Expect(newTestAROControlPlaneService(aroScope, mock).Reconcile(t.Context())).To(MatchError(ContainSubstring("unavailable")))
+		g.Expect(mock.reconciled).To(BeZero(), "a read error must not drop the ExternalAuth from the desired resources")
+	})
+
+	t.Run("clears the condition when the last ExternalAuth is removed", func(t *testing.T) {
+		g := NewWithT(t)
+		aroScope, _ := newTestAROControlPlaneScope(t, readyHcpOpenShiftCluster())
+		conditions.Set(aroScope.ControlPlane, metav1.Condition{Type: cplane.ExternalAuthReadyCondition, Status: metav1.ConditionTrue, Reason: scope.ProvisioningStateSucceeded})
+
+		g.Expect(newTestAROControlPlaneService(aroScope, &mockResourceReconciler{}).Reconcile(t.Context())).To(Succeed())
+		g.Expect(conditions.Get(aroScope.ControlPlane, cplane.ExternalAuthReadyCondition)).To(BeNil())
+	})
+}
+
+func TestAROControlPlaneService_ExternalAuthCondition(t *testing.T) {
+	const second = "second-external-auth"
+	readyPool := nodePool("pool", testHcpClusterName, true)
+	testcases := []struct {
+		name         string
+		objs         []client.Object
+		getErr       error
+		expectStatus metav1.ConditionStatus
+		expectReason string
+		expectMsg    string
+	}{
+		{
+			name:         "not created yet",
+			expectStatus: metav1.ConditionFalse,
+			expectReason: externalAuthNotFoundReason,
+			expectMsg:    "ExternalAuth resource " + testExternalAuthName + " not yet created",
+		},
+		{
+			name:         "read error",
+			getErr:       apierrors.NewServiceUnavailable("unavailable"),
+			expectStatus: metav1.ConditionUnknown,
+			expectReason: getResourceFailedReason,
+			expectMsg:    "unavailable",
+		},
+		{
+			name: "all ready",
+			objs: []client.Object{
+				externalAuth(testExternalAuthName, asoReady(metav1.ConditionTrue, 1, "", "", "")),
+				externalAuth(second, asoReady(metav1.ConditionTrue, 1, "", "", "")),
+			},
+			expectStatus: metav1.ConditionTrue,
+			expectReason: scope.ProvisioningStateSucceeded,
+		},
+		{
+			name: "a ready first entry doesn't mask a pending second one",
+			objs: []client.Object{
+				externalAuth(testExternalAuthName, asoReady(metav1.ConditionTrue, 1, "", "", "")),
+				externalAuth(second, asoReady(metav1.ConditionFalse, 1, asoconditions.ConditionSeverityWarning, "Reconciling", "configuring")),
+			},
+			expectStatus: metav1.ConditionFalse,
+			expectReason: "Reconciling",
+			expectMsg:    second + ": [Warning] configuring",
+		},
+	}
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			test := aroControlPlaneTest{
+				resources: []runtime.RawExtension{hcpOpenShiftClusterResource(), externalAuthResource(testExternalAuthName), externalAuthResource(second)},
+				objs:      append([]client.Object{readyHcpOpenShiftCluster(), readyPool.DeepCopy()}, tc.objs...),
+			}
+			if tc.getErr != nil {
+				test.funcs = &interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*unstructured.Unstructured); ok && obj.GetObjectKind().GroupVersionKind().Kind == hcpOpenShiftClustersExternalAuthKind {
+							return tc.getErr
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}
+			}
+			aroScope, _ := test.scope(t)
+
+			g.Expect(newTestAROControlPlaneService(aroScope, &mockResourceReconciler{}).Reconcile(t.Context())).To(Succeed())
+			condition := conditions.Get(aroScope.ControlPlane, cplane.ExternalAuthReadyCondition)
+			g.Expect(condition).NotTo(BeNil())
+			g.Expect(condition.Status).To(Equal(tc.expectStatus))
+			g.Expect(condition.Reason).To(Equal(tc.expectReason))
+			g.Expect(condition.Message).To(ContainSubstring(tc.expectMsg))
+		})
+	}
 }
 
 func TestAROControlPlaneService_ReconcileKubeconfig(t *testing.T) {
@@ -331,7 +715,9 @@ func TestAROControlPlaneService_ReconcileKubeconfig(t *testing.T) {
 				}))
 				kubeconfig, err := clientcmd.Load(kubeconfigSecret.Data[secret.KubeconfigDataName])
 				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(kubeconfig.Clusters["test-cluster"].InsecureSkipTLSVerify).To(BeTrue())
+				// The API server certificate is verified with the system trust store.
+				g.Expect(kubeconfig.Clusters["test-cluster"].InsecureSkipTLSVerify).To(BeFalse())
+				g.Expect(kubeconfig.Clusters["test-cluster"].CertificateAuthorityData).To(BeEmpty())
 				g.Expect(apierrors.IsNotFound(c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: secret.Name("test-cluster", secret.ClusterCA)}, &corev1.Secret{}))).To(BeTrue())
 			},
 		},
@@ -344,9 +730,8 @@ func TestAROControlPlaneService_ReconcileKubeconfig(t *testing.T) {
 				kubeconfig, err := clientcmd.Load(getKubeconfigSecret(g, c).Data[secret.KubeconfigDataName])
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(kubeconfig.Clusters["test-cluster"].InsecureSkipTLSVerify).To(BeFalse())
-				caSecret := &corev1.Secret{}
-				g.Expect(c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: secret.Name("test-cluster", secret.ClusterCA)}, caSecret)).To(Succeed())
-				g.Expect(caSecret.Data).To(HaveKey(secret.TLSCrtDataName))
+				g.Expect(kubeconfig.Clusters["test-cluster"].CertificateAuthorityData).NotTo(BeEmpty())
+				g.Expect(apierrors.IsNotFound(c.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: secret.Name("test-cluster", secret.ClusterCA)}, &corev1.Secret{}))).To(BeTrue(), "CAPZ doesn't write a cluster CA Secret")
 			},
 		},
 		{
@@ -422,21 +807,28 @@ func TestAROControlPlaneService_Delete(t *testing.T) {
 	g.Expect(newTestAROControlPlaneService(aroScope, &mockResourceReconciler{deleteErr: errors.New("delete error")}).Delete(t.Context())).To(HaveOccurred())
 }
 
-// mockResourceReconciler is a mock implementation of resourceReconciler for testing
+// mockResourceReconciler is a mock implementation of resourceReconciler for testing. It records the resources it
+// was created with and how often it was called.
 type mockResourceReconciler struct {
 	reconcileErr error
 	pauseErr     error
 	deleteErr    error
+
+	resources                   []*unstructured.Unstructured
+	reconciled, paused, deleted int
 }
 
 func (m *mockResourceReconciler) Reconcile(_ context.Context) error {
+	m.reconciled++
 	return m.reconcileErr
 }
 
 func (m *mockResourceReconciler) Pause(_ context.Context) error {
+	m.paused++
 	return m.pauseErr
 }
 
 func (m *mockResourceReconciler) Delete(_ context.Context) error {
+	m.deleted++
 	return m.deleteErr
 }

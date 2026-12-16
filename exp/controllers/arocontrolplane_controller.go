@@ -19,11 +19,10 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
-	asoredhatopenshiftv1hub "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview/storage"
-	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -33,22 +32,22 @@ import (
 	"sigs.k8s.io/cluster-api/controllers/external"
 	"sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/cluster-api/util/annotations"
+	"sigs.k8s.io/cluster-api/util/conditions"
 	"sigs.k8s.io/cluster-api/util/patch"
 	"sigs.k8s.io/cluster-api/util/predicates"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"sigs.k8s.io/cluster-api-provider-azure/azure"
 	"sigs.k8s.io/cluster-api-provider-azure/azure/scope"
 	"sigs.k8s.io/cluster-api-provider-azure/controllers"
 	cplane "sigs.k8s.io/cluster-api-provider-azure/exp/api/controlplane/v1beta2"
 	infrav2exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta2"
-	"sigs.k8s.io/cluster-api-provider-azure/pkg/coalescing"
 	"sigs.k8s.io/cluster-api-provider-azure/pkg/mutators"
 	"sigs.k8s.io/cluster-api-provider-azure/util/reconciler"
 	"sigs.k8s.io/cluster-api-provider-azure/util/tele"
@@ -56,9 +55,20 @@ import (
 
 var errInvalidClusterKind = errors.New("AROControlPlane cannot be used without AROCluster")
 
-// aroControlPlaneKubeconfigRequeueAfter is how often the AROControlPlane is reconciled while its HcpOpenShiftCluster
-// is ready but ASO hasn't written its credentials yet, in addition to the watch on those credentials.
-const aroControlPlaneKubeconfigRequeueAfter = 30 * time.Second
+const (
+	// aroControlPlaneKubeconfigRequeueAfter is how often the AROControlPlane is reconciled while its
+	// HcpOpenShiftCluster is ready but ASO hasn't written usable credentials yet, in addition to the watch on them.
+	aroControlPlaneKubeconfigRequeueAfter = 30 * time.Second
+	// aroControlPlaneDeleteRequeueAfter is how often the AROControlPlane is reconciled while its resources are being
+	// deleted.
+	aroControlPlaneDeleteRequeueAfter = 15 * time.Second
+
+	// Reasons for the AROControlPlaneReady condition.
+	aroControlPlaneReadyReason              = "Ready"
+	aroControlPlaneWaitingForInfraReason    = "WaitingForInfrastructure"
+	aroControlPlaneWaitingForHcpReason      = "WaitingForHcpOpenShiftCluster"
+	aroControlPlaneWaitingForKubeconfReason = "WaitingForKubeconfig"
+)
 
 // AROControlPlaneReconciler reconciles a AROControlPlane object.
 type AROControlPlaneReconciler struct {
@@ -69,21 +79,16 @@ type AROControlPlaneReconciler struct {
 }
 
 // SetupWithManager sets up the controller with the Manager.
-func (r *AROControlPlaneReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, options controllers.Options) error {
+func (r *AROControlPlaneReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, options controller.Options) error {
 	_, log, done := tele.StartSpanWithLogger(ctx,
 		"controllers.AROControlPlaneReconciler.SetupWithManager",
 		tele.KVP("controller", cplane.AROControlPlaneKind),
 	)
 	defer done()
 
-	var reconciler reconcile.Reconciler = r
-	if options.Cache != nil {
-		reconciler = coalescing.NewReconciler(r, options.Cache, log)
-	}
-
 	// Build controller - ASO resource watches are handled dynamically via external.ObjectTracker
 	c, err := ctrl.NewControllerManagedBy(mgr).
-		WithOptions(options.Options).
+		WithOptions(options).
 		For(&cplane.AROControlPlane{}, builder.WithPredicates(
 			predicate.And(
 				predicates.ResourceHasFilterLabel(mgr.GetScheme(), log, r.WatchFilterValue),
@@ -131,7 +136,7 @@ func (r *AROControlPlaneReconciler) SetupWithManager(ctx context.Context, mgr ct
 			&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(r.hcpOpenShiftClusterSecretToAROControlPlane),
 		).
-		Build(reconciler)
+		Build(r)
 	if err != nil {
 		return fmt.Errorf("failed setting up the AROControlPlane controller manager: %w", err)
 	}
@@ -209,7 +214,7 @@ func (r *AROControlPlaneReconciler) aroClusterToAROControlPlane(ctx context.Cont
 func (r *AROControlPlaneReconciler) hcpOpenShiftClusterSecretToAROControlPlane(ctx context.Context, o client.Object) []ctrl.Request {
 	for _, ref := range o.GetOwnerReferences() {
 		gv, err := schema.ParseGroupVersion(ref.APIVersion)
-		if err != nil || gv.Group != asoredhatopenshiftv1hub.GroupVersion.Group || ref.Kind != scope.HcpClusterKindName {
+		if err != nil || gv.Group != aroHCPGroup || ref.Kind != scope.HcpClusterKindName {
 			continue
 		}
 		hcpCluster := &metav1.PartialObjectMetadata{}
@@ -345,56 +350,47 @@ func (r *AROControlPlaneReconciler) reconcileNormal(ctx context.Context, scope *
 
 	svc := r.getNewAROControlPlaneReconciler(scope)
 	if err := svc.Reconcile(ctx); err != nil {
-		// Handle transient and terminal errors
-		log := log.WithValues("name", scope.ControlPlane.Name, "namespace", scope.ControlPlane.Namespace)
-		var reconcileError azure.ReconcileError
-		if errors.As(err, &reconcileError) {
-			if reconcileError.IsTerminal() {
-				log.Error(err, "failed to reconcile AROControlPlane")
-				return reconcile.Result{}, nil
-			}
-
-			if reconcileError.IsTransient() {
-				log.V(4).Info("requeuing due to transient failure", "error", err)
-				return reconcile.Result{RequeueAfter: reconcileError.RequeueAfter()}, nil
-			}
-
-			return reconcile.Result{}, errors.Wrap(err, "failed to reconcile AROControlPlane")
-		}
-
-		return reconcile.Result{}, errors.Wrapf(err, "error creating AROControlPlane %s/%s", scope.ControlPlane.Namespace, scope.ControlPlane.Name)
+		return ctrl.Result{}, fmt.Errorf("failed to reconcile AROControlPlane %s/%s: %w", aroControlPlane.Namespace, aroControlPlane.Name, err)
 	}
 
-	// Check HcpClusterReady condition - this is the authoritative source for HCP cluster readiness
-	hcpClusterReady := false
-	for _, condition := range aroControlPlane.Status.Conditions {
-		if condition.Type == cplane.HcpClusterReadyCondition && condition.Status == metav1.ConditionTrue {
-			hcpClusterReady = true
-			break
-		}
-	}
-
-	// The control plane is ready when the HcpOpenShiftCluster is ready and the CAPI kubeconfig Secret was written
-	// from a usable kubeconfig in this reconcile.
-	scope.ControlPlane.Status.Ready = hcpClusterReady && svc.kubeconfigReady
-
-	// Per the CAPI v1beta2 contract, ControlPlaneInitialized stays true once the control plane was initialized,
-	// even if it later becomes not ready.
-	if scope.ControlPlane.Status.Ready {
-		scope.ControlPlane.Status.Initialization.ControlPlaneInitialized = ptr.To(true)
-	}
-
+	// The control plane is ready when the AROCluster infrastructure is ready, the HcpOpenShiftCluster is ready for its
+	// current generation and the CAPI kubeconfig Secret was written from a usable kubeconfig, all observed in this
+	// reconcile. AROControlPlaneReady reports which of them it's waiting for.
+	result := ctrl.Result{}
 	switch {
-	case scope.ControlPlane.Status.Ready:
-		log.V(4).Info("Control plane is ready (HCP cluster ready and kubeconfig available)")
-	case hcpClusterReady:
-		log.Info("HCP cluster is ready, waiting for ASO to write its credentials")
-		return ctrl.Result{RequeueAfter: aroControlPlaneKubeconfigRequeueAfter}, nil
+	case !svc.infrastructureReady:
+		// The AROCluster watch reconciles the control plane when the infrastructure changes.
+		setAROControlPlaneNotReady(aroControlPlane, aroControlPlaneWaitingForInfraReason, svc.infrastructureMessage)
+	case !svc.hcpClusterReady:
+		// The HcpOpenShiftCluster watch reconciles the control plane when it changes.
+		setAROControlPlaneNotReady(aroControlPlane, aroControlPlaneWaitingForHcpReason, "Waiting for the HcpOpenShiftCluster to be ready")
+	case !svc.kubeconfigReady:
+		setAROControlPlaneNotReady(aroControlPlane, aroControlPlaneWaitingForKubeconfReason, "Waiting for ASO to write the HcpOpenShiftCluster credentials")
+		result = ctrl.Result{RequeueAfter: aroControlPlaneKubeconfigRequeueAfter}
 	default:
-		log.V(4).Info("Waiting for HCP cluster to be ready")
+		aroControlPlane.Status.Ready = true
+		// Per the CAPI v1beta2 contract, ControlPlaneInitialized stays true once the control plane was initialized,
+		// even if it later becomes not ready.
+		aroControlPlane.Status.Initialization.ControlPlaneInitialized = ptr.To(true)
+		conditions.Set(aroControlPlane, metav1.Condition{
+			Type:   cplane.AROControlPlaneReadyCondition,
+			Status: metav1.ConditionTrue,
+			Reason: aroControlPlaneReadyReason,
+		})
 	}
+	log.V(4).Info("reconciled AROControlPlane", "ready", aroControlPlane.Status.Ready)
+	return result, nil
+}
 
-	return ctrl.Result{}, nil
+// setAROControlPlaneNotReady marks the control plane not ready, explaining why in the AROControlPlaneReady condition.
+func setAROControlPlaneNotReady(aroControlPlane *cplane.AROControlPlane, reason, message string) {
+	aroControlPlane.Status.Ready = false
+	conditions.Set(aroControlPlane, metav1.Condition{
+		Type:    cplane.AROControlPlaneReadyCondition,
+		Status:  metav1.ConditionFalse,
+		Reason:  reason,
+		Message: message,
+	})
 }
 
 func (r *AROControlPlaneReconciler) reconcilePaused(ctx context.Context, scope *scope.AROControlPlaneScope) (ctrl.Result, error) {
@@ -405,11 +401,11 @@ func (r *AROControlPlaneReconciler) reconcilePaused(ctx context.Context, scope *
 
 	svc := r.getNewAROControlPlaneReconciler(scope)
 	if err := svc.Pause(ctx); err != nil {
-		return reconcile.Result{}, errors.Wrap(err, "failed to pause control plane services")
+		return ctrl.Result{}, fmt.Errorf("failed to pause control plane services: %w", err)
 	}
 	controllers.RemoveBlockMoveAnnotation(scope.ControlPlane)
 
-	return reconcile.Result{}, nil
+	return ctrl.Result{}, nil
 }
 
 func (r *AROControlPlaneReconciler) reconcileDelete(ctx context.Context, scope *scope.AROControlPlaneScope) (ctrl.Result, error) {
@@ -422,21 +418,16 @@ func (r *AROControlPlaneReconciler) reconcileDelete(ctx context.Context, scope *
 
 	svc := r.getNewAROControlPlaneReconciler(scope)
 	if err := svc.Delete(ctx); err != nil {
-		// Handle transient errors
-		var reconcileError azure.ReconcileError
-		if errors.As(err, &reconcileError) && reconcileError.IsTransient() {
-			if azure.IsOperationNotDoneError(reconcileError) {
-				log.V(2).Info(fmt.Sprintf("AROControlPlane delete not done: %s", reconcileError.Error()))
-			} else {
-				log.V(2).Info("transient failure to delete AROControlPlane, retrying")
-			}
-			return reconcile.Result{RequeueAfter: reconcileError.RequeueAfter()}, nil
-		}
-		return reconcile.Result{}, errors.Wrapf(err, "error deleting AROControlPlane %s/%s", scope.ControlPlane.Namespace, scope.ControlPlane.Name)
+		return ctrl.Result{}, fmt.Errorf("failed to delete AROControlPlane %s/%s: %w", scope.ControlPlane.Namespace, scope.ControlPlane.Name, err)
+	}
+
+	if len(scope.ControlPlane.Status.Resources) > 0 {
+		log.V(4).Info("waiting for resources to be deleted", "remainingResources", len(scope.ControlPlane.Status.Resources))
+		return ctrl.Result{RequeueAfter: aroControlPlaneDeleteRequeueAfter}, nil
 	}
 
 	// The HcpOpenShiftCluster and the other resources are gone, so remove the finalizer.
 	controllerutil.RemoveFinalizer(scope.ControlPlane, cplane.AROControlPlaneFinalizer)
 
-	return reconcile.Result{}, nil
+	return ctrl.Result{}, nil
 }

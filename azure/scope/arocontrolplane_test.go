@@ -79,16 +79,6 @@ func TestAROControlPlaneScope_MakeEmptyKubeConfigSecret(t *testing.T) {
 	expectControlledByAROControlPlane(g, kubeconfigSecret.OwnerReferences)
 }
 
-func TestAROControlPlaneScope_MakeClusterCA(t *testing.T) {
-	g := NewWithT(t)
-	s := newTestAROControlPlaneScope()
-
-	caSecret := s.MakeClusterCA()
-	g.Expect(caSecret.Name).To(Equal("test-cluster-ca"))
-	g.Expect(caSecret.Namespace).To(Equal("test-ns"))
-	expectControlledByAROControlPlane(g, caSecret.OwnerReferences)
-}
-
 func TestAROControlPlaneScope_ClusterNameAndNamespace(t *testing.T) {
 	g := NewWithT(t)
 	s := newTestAROControlPlaneScope()

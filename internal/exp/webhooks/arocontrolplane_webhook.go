@@ -84,6 +84,17 @@ func validateAROControlPlane(m *controlplanev1beta2.AROControlPlane) error {
 	allErrs = append(allErrs, errs...)
 	hasCluster := false
 	for _, r := range resources {
+		// An AROControlPlane manages only the HcpOpenShiftCluster and its ExternalAuths, in its own namespace. The
+		// AROCluster manages the infrastructure they reference, and the AROMachinePools the node pools.
+		if !r.isARO(hcpOpenShiftClusterKind) && !r.isARO(hcpOpenShiftClustersExternalAuthKind) {
+			allErrs = append(allErrs, field.NotSupported(r.path.Child("kind"), r.gvk.GroupKind().String(),
+				[]string{hcpOpenShiftClusterKind + "." + aroHCPGroup, hcpOpenShiftClustersExternalAuthKind + "." + aroHCPGroup}))
+			continue
+		}
+		if ns := r.obj.GetNamespace(); ns != "" && ns != m.Namespace {
+			allErrs = append(allErrs, field.Invalid(r.path.Child("metadata", "namespace"), ns,
+				"must be empty or the namespace of the AROControlPlane, "+m.Namespace))
+		}
 		if !r.isARO(hcpOpenShiftClusterKind) {
 			continue
 		}

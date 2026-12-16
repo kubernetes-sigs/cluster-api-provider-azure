@@ -25,10 +25,12 @@ import (
 	asoredhatopenshiftv2026 "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	clusterctlv1 "sigs.k8s.io/cluster-api/cmd/clusterctl/api/v1alpha3"
 	"sigs.k8s.io/cluster-api/util/conditions"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,139 +38,183 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
-	"sigs.k8s.io/cluster-api-provider-azure/azure"
 	"sigs.k8s.io/cluster-api-provider-azure/azure/scope"
 	cplane "sigs.k8s.io/cluster-api-provider-azure/exp/api/controlplane/v1beta2"
 	infrav2exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta2"
 )
 
-// fakeAROControlPlaneService returns a service factory whose Reconcile sets the HcpClusterReady condition to
-// hcpReady and reports kubeconfigReady, or returns reconcileErr.
-func fakeAROControlPlaneService(hcpReady, kubeconfigReady bool, reconcileErr error) func(*scope.AROControlPlaneScope) *aroControlPlaneService {
+// serviceState is what the fake service observes in Reconcile.
+type serviceState struct {
+	infrastructureReady, hcpClusterReady, kubeconfigReady bool
+}
+
+var (
+	waitingForInfrastructure = serviceState{}
+	waitingForHcpCluster     = serviceState{infrastructureReady: true}
+	waitingForKubeconfig     = serviceState{infrastructureReady: true, hcpClusterReady: true}
+	controlPlaneReady        = serviceState{infrastructureReady: true, hcpClusterReady: true, kubeconfigReady: true}
+)
+
+// fakeServiceCalls records the calls of the fake service.
+type fakeServiceCalls struct {
+	reconciled, paused, deleted int
+}
+
+// fakeAROControlPlaneService returns a service factory whose Reconcile reports state or returns reconcileErr, and
+// whose Delete leaves remainingResources in the control plane status.
+func fakeAROControlPlaneService(state serviceState, reconcileErr error, calls *fakeServiceCalls, remainingResources ...infrav1.ResourceStatus) func(*scope.AROControlPlaneScope) *aroControlPlaneService {
+	if calls == nil {
+		calls = &fakeServiceCalls{}
+	}
 	return func(aroScope *scope.AROControlPlaneScope) *aroControlPlaneService {
-		svc := &aroControlPlaneService{
-			Pause:  func(context.Context) error { return nil },
-			Delete: func(context.Context) error { return nil },
-		}
+		svc := &aroControlPlaneService{}
 		svc.Reconcile = func(context.Context) error {
+			calls.reconciled++
 			if reconcileErr != nil {
 				return reconcileErr
 			}
-			status := metav1.ConditionFalse
-			if hcpReady {
-				status = metav1.ConditionTrue
-			}
-			conditions.Set(aroScope.ControlPlane, metav1.Condition{Type: cplane.HcpClusterReadyCondition, Status: status, Reason: "Test"})
-			svc.kubeconfigReady = kubeconfigReady
+			svc.infrastructureReady = state.infrastructureReady
+			svc.infrastructureMessage = "infrastructure isn't ready"
+			svc.hcpClusterReady = state.hcpClusterReady
+			svc.kubeconfigReady = state.kubeconfigReady
+			return nil
+		}
+		svc.Pause = func(context.Context) error {
+			calls.paused++
+			return nil
+		}
+		svc.Delete = func(context.Context) error {
+			calls.deleted++
+			aroScope.ControlPlane.Status.Resources = remainingResources
 			return nil
 		}
 		return svc
 	}
 }
 
-func TestAROControlPlaneReconciler_Reconcile(t *testing.T) {
-	initialized := createControlPlane(testControlPlaneName, testNamespace, nil, false)
-	initialized.Status.Initialization = &cplane.AROControlPlaneInitializationStatus{ControlPlaneInitialized: ptr.To(true)}
+// newAROControlPlaneTestClient returns a fake client with the objects, the control plane owned by the cluster.
+func newAROControlPlaneTestClient(cluster *clusterv1.Cluster, controlPlane *cplane.AROControlPlane) client.Client {
+	var objs []client.Object
+	if cluster != nil {
+		objs = append(objs, cluster)
+		controlPlane.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: clusterv1.GroupVersion.String(),
+			Kind:       "Cluster",
+			Name:       cluster.Name,
+			UID:        cluster.UID,
+		}}
+	}
+	if controlPlane != nil {
+		objs = append(objs, controlPlane)
+	}
+	return fake.NewClientBuilder().
+		WithScheme(aroControlPlaneTestScheme()).
+		WithObjects(objs...).
+		WithStatusSubresource(&cplane.AROControlPlane{}).
+		Build()
+}
 
+func reconcileAROControlPlane(t *testing.T, c client.Client, newService func(*scope.AROControlPlaneScope) *aroControlPlaneService) (ctrl.Result, error) {
+	t.Helper()
+	reconciler := &AROControlPlaneReconciler{Client: c, getNewAROControlPlaneReconciler: newService}
+	return reconciler.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: testControlPlaneName, Namespace: testNamespace}})
+}
+
+func getAROControlPlane(g *WithT, c client.Client) *cplane.AROControlPlane {
+	cp := &cplane.AROControlPlane{}
+	g.Expect(c.Get(context.Background(), client.ObjectKey{Name: testControlPlaneName, Namespace: testNamespace}, cp)).To(Succeed())
+	return cp
+}
+
+func TestAROControlPlaneReconciler_Reconcile(t *testing.T) {
+	readyBefore := func() *cplane.AROControlPlane {
+		cp := createControlPlane(testControlPlaneName, testNamespace, nil, false)
+		cp.Status.Ready = true
+		cp.Status.Initialization = &cplane.AROControlPlaneInitializationStatus{ControlPlaneInitialized: ptr.To(true)}
+		return cp
+	}
 	withoutResources := createControlPlane(testControlPlaneName, testNamespace, nil, false)
 	withoutResources.Spec.Resources = nil
 
 	terminal := func(g *WithT, err error) {
-		g.Expect(errors.Is(err, reconcile.TerminalError(nil))).To(BeTrue())
+		g.Expect(errors.Is(err, reconcile.TerminalError(nil))).To(BeTrue(), "expected a terminal error, got %v", err)
 	}
 
 	testCases := []struct {
-		name            string
-		aroControlPlane *cplane.AROControlPlane
-		cluster         *clusterv1.Cluster
-		newService      func(*scope.AROControlPlaneScope) *aroControlPlaneService
-		expectedResult  ctrl.Result
-		expectErr       func(*WithT, error)
-		validateResult  func(*WithT, *cplane.AROControlPlane)
+		name               string
+		aroControlPlane    *cplane.AROControlPlane
+		cluster            *clusterv1.Cluster
+		state              serviceState
+		reconcileErr       error
+		expectedResult     ctrl.Result
+		expectErr          func(*WithT, error)
+		expectReady        bool
+		expectInitialized  bool
+		expectReadyReason  string
+		expectNotReconcile bool
 	}{
 		{
-			name:           "control plane not found",
-			expectedResult: ctrl.Result{},
+			name:              "waiting for the infrastructure",
+			aroControlPlane:   createControlPlane(testControlPlaneName, testNamespace, nil, false),
+			cluster:           createCluster(testClusterName, testNamespace, false),
+			state:             waitingForInfrastructure,
+			expectReadyReason: aroControlPlaneWaitingForInfraReason,
 		},
 		{
-			name:            "HcpOpenShiftCluster not ready",
+			name:              "infrastructure no longer ready after the control plane was ready",
+			aroControlPlane:   readyBefore(),
+			cluster:           createCluster(testClusterName, testNamespace, false),
+			state:             waitingForInfrastructure,
+			expectInitialized: true,
+			expectReadyReason: aroControlPlaneWaitingForInfraReason,
+		},
+		{
+			name:              "HcpOpenShiftCluster not ready",
+			aroControlPlane:   createControlPlane(testControlPlaneName, testNamespace, nil, false),
+			cluster:           createCluster(testClusterName, testNamespace, false),
+			state:             waitingForHcpCluster,
+			expectReadyReason: aroControlPlaneWaitingForHcpReason,
+		},
+		{
+			name:              "HcpOpenShiftCluster no longer ready after the control plane was ready",
+			aroControlPlane:   readyBefore(),
+			cluster:           createCluster(testClusterName, testNamespace, false),
+			state:             waitingForHcpCluster,
+			expectInitialized: true,
+			expectReadyReason: aroControlPlaneWaitingForHcpReason,
+		},
+		{
+			name:              "HcpOpenShiftCluster ready, waiting for the kubeconfig",
+			aroControlPlane:   createControlPlane(testControlPlaneName, testNamespace, nil, false),
+			cluster:           createCluster(testClusterName, testNamespace, false),
+			state:             waitingForKubeconfig,
+			expectedResult:    ctrl.Result{RequeueAfter: aroControlPlaneKubeconfigRequeueAfter},
+			expectReadyReason: aroControlPlaneWaitingForKubeconfReason,
+		},
+		{
+			name:              "ready",
+			aroControlPlane:   createControlPlane(testControlPlaneName, testNamespace, nil, false),
+			cluster:           createCluster(testClusterName, testNamespace, false),
+			state:             controlPlaneReady,
+			expectReady:       true,
+			expectInitialized: true,
+			expectReadyReason: aroControlPlaneReadyReason,
+		},
+		{
+			name:            "terminal reconcile error stays terminal",
 			aroControlPlane: createControlPlane(testControlPlaneName, testNamespace, nil, false),
 			cluster:         createCluster(testClusterName, testNamespace, false),
-			newService:      fakeAROControlPlaneService(false, false, nil),
-			expectedResult:  ctrl.Result{},
-			validateResult: func(g *WithT, cp *cplane.AROControlPlane) {
-				g.Expect(cp.Status.Ready).To(BeFalse())
-				g.Expect(cp.Status.Initialization.ControlPlaneInitialized).To(HaveValue(BeFalse()))
-			},
-		},
-		{
-			name:            "HcpOpenShiftCluster ready, waiting for the kubeconfig",
-			aroControlPlane: createControlPlane(testControlPlaneName, testNamespace, nil, false),
-			cluster:         createCluster(testClusterName, testNamespace, false),
-			newService:      fakeAROControlPlaneService(true, false, nil),
-			expectedResult:  ctrl.Result{RequeueAfter: aroControlPlaneKubeconfigRequeueAfter},
-			validateResult: func(g *WithT, cp *cplane.AROControlPlane) {
-				g.Expect(cp.Status.Ready).To(BeFalse())
-				g.Expect(cp.Status.Initialization.ControlPlaneInitialized).To(HaveValue(BeFalse()))
-			},
-		},
-		{
-			name:            "HcpOpenShiftCluster ready with the kubeconfig",
-			aroControlPlane: createControlPlane(testControlPlaneName, testNamespace, nil, false),
-			cluster:         createCluster(testClusterName, testNamespace, false),
-			newService:      fakeAROControlPlaneService(true, true, nil),
-			expectedResult:  ctrl.Result{},
-			validateResult: func(g *WithT, cp *cplane.AROControlPlane) {
-				g.Expect(cp.Status.Ready).To(BeTrue())
-				g.Expect(cp.Status.Initialization.ControlPlaneInitialized).To(HaveValue(BeTrue()))
-			},
-		},
-		{
-			name:            "ControlPlaneInitialized stays true when the control plane is no longer ready",
-			aroControlPlane: initialized,
-			cluster:         createCluster(testClusterName, testNamespace, false),
-			newService:      fakeAROControlPlaneService(false, false, nil),
-			expectedResult:  ctrl.Result{},
-			validateResult: func(g *WithT, cp *cplane.AROControlPlane) {
-				g.Expect(cp.Status.Ready).To(BeFalse())
-				g.Expect(cp.Status.Initialization.ControlPlaneInitialized).To(HaveValue(BeTrue()))
-			},
-		},
-		{
-			name:            "paused cluster",
-			aroControlPlane: createControlPlane(testControlPlaneName, testNamespace, nil, false),
-			cluster:         createCluster(testClusterName, testNamespace, true),
-			newService:      fakeAROControlPlaneService(false, false, nil),
-			expectedResult:  ctrl.Result{},
-		},
-		{
-			name:            "control plane with pause annotation",
-			aroControlPlane: createControlPlane(testControlPlaneName, testNamespace, nil, true),
-			cluster:         createCluster(testClusterName, testNamespace, false),
-			newService:      fakeAROControlPlaneService(false, false, nil),
-			expectedResult:  ctrl.Result{},
-		},
-		{
-			name:            "reconcile error - transient",
-			aroControlPlane: createControlPlane(testControlPlaneName, testNamespace, nil, false),
-			cluster:         createCluster(testClusterName, testNamespace, false),
-			newService:      fakeAROControlPlaneService(false, false, azure.WithTransientError(errors.New("not done"), 15*time.Second)),
-			expectedResult:  ctrl.Result{RequeueAfter: 15 * time.Second},
-		},
-		{
-			name:            "reconcile error - terminal",
-			aroControlPlane: createControlPlane(testControlPlaneName, testNamespace, nil, false),
-			cluster:         createCluster(testClusterName, testNamespace, false),
-			newService:      fakeAROControlPlaneService(false, false, azure.WithTerminalError(errors.New("invalid"))),
-			expectedResult:  ctrl.Result{},
+			reconcileErr:    reconcile.TerminalError(errors.New("invalid")),
+			expectErr:       terminal,
 		},
 		{
 			name:            "reconcile error",
 			aroControlPlane: createControlPlane(testControlPlaneName, testNamespace, nil, false),
 			cluster:         createCluster(testClusterName, testNamespace, false),
-			newService:      fakeAROControlPlaneService(false, false, errors.New("boom")),
+			reconcileErr:    errors.New("boom"),
 			expectErr: func(g *WithT, err error) {
 				g.Expect(err).To(MatchError(ContainSubstring("boom")))
+				g.Expect(errors.Is(err, reconcile.TerminalError(nil))).To(BeFalse())
 			},
 		},
 		{
@@ -184,50 +230,25 @@ func TestAROControlPlaneReconciler_Reconcile(t *testing.T) {
 					},
 				},
 			},
-			expectErr: terminal,
+			expectErr:          terminal,
+			expectNotReconcile: true,
 		},
 		{
-			name:            "no resources",
-			aroControlPlane: withoutResources,
-			cluster:         createCluster(testClusterName, testNamespace, false),
-			expectErr:       terminal,
+			name:               "no resources",
+			aroControlPlane:    withoutResources,
+			cluster:            createCluster(testClusterName, testNamespace, false),
+			expectErr:          terminal,
+			expectNotReconcile: true,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
+			c := newAROControlPlaneTestClient(tc.cluster, tc.aroControlPlane)
+			calls := &fakeServiceCalls{}
 
-			var initObjects []client.Object
-			if tc.cluster != nil {
-				initObjects = append(initObjects, tc.cluster)
-			}
-			if tc.aroControlPlane != nil {
-				if tc.cluster != nil {
-					tc.aroControlPlane.OwnerReferences = []metav1.OwnerReference{{
-						APIVersion: clusterv1.GroupVersion.String(),
-						Kind:       "Cluster",
-						Name:       tc.cluster.Name,
-						UID:        tc.cluster.UID,
-					}}
-				}
-				initObjects = append(initObjects, tc.aroControlPlane)
-			}
-
-			fakeClient := fake.NewClientBuilder().
-				WithScheme(aroControlPlaneTestScheme()).
-				WithObjects(initObjects...).
-				WithStatusSubresource(&cplane.AROControlPlane{}).
-				Build()
-
-			reconciler := &AROControlPlaneReconciler{
-				Client:                          fakeClient,
-				getNewAROControlPlaneReconciler: tc.newService,
-			}
-
-			result, err := reconciler.Reconcile(t.Context(), ctrl.Request{
-				NamespacedName: types.NamespacedName{Name: testControlPlaneName, Namespace: testNamespace},
-			})
+			result, err := reconcileAROControlPlane(t, c, fakeAROControlPlaneService(tc.state, tc.reconcileErr, calls))
 			if tc.expectErr != nil {
 				g.Expect(err).To(HaveOccurred())
 				tc.expectErr(g, err)
@@ -235,14 +256,135 @@ func TestAROControlPlaneReconciler_Reconcile(t *testing.T) {
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(result).To(Equal(tc.expectedResult))
 			}
-
-			if tc.validateResult != nil {
-				updatedCP := &cplane.AROControlPlane{}
-				g.Expect(fakeClient.Get(t.Context(), client.ObjectKeyFromObject(tc.aroControlPlane), updatedCP)).To(Succeed())
-				tc.validateResult(g, updatedCP)
+			if tc.expectNotReconcile {
+				g.Expect(calls.reconciled).To(BeZero())
 			}
+			if tc.expectReadyReason == "" {
+				return
+			}
+
+			cp := getAROControlPlane(g, c)
+			g.Expect(cp.Status.Ready).To(Equal(tc.expectReady))
+			g.Expect(cp.Status.Initialization.ControlPlaneInitialized).To(HaveValue(Equal(tc.expectInitialized)))
+			condition := conditions.Get(cp, cplane.AROControlPlaneReadyCondition)
+			g.Expect(condition).NotTo(BeNil())
+			expectedStatus := metav1.ConditionFalse
+			if tc.expectReady {
+				expectedStatus = metav1.ConditionTrue
+			}
+			g.Expect(condition.Status).To(Equal(expectedStatus))
+			g.Expect(condition.Reason).To(Equal(tc.expectReadyReason))
 		})
 	}
+}
+
+func TestAROControlPlaneReconciler_ReconcileNotFound(t *testing.T) {
+	g := NewWithT(t)
+	result, err := reconcileAROControlPlane(t, newAROControlPlaneTestClient(nil, nil), nil)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result).To(Equal(ctrl.Result{}))
+}
+
+func TestAROControlPlaneReconciler_InitialReconcile(t *testing.T) {
+	newControlPlane := func() *cplane.AROControlPlane {
+		cp := createControlPlane(testControlPlaneName, testNamespace, nil, false)
+		cp.Finalizers = nil
+		delete(cp.Annotations, clusterctlv1.BlockMoveAnnotation)
+		return cp
+	}
+
+	t.Run("waits for the owner reference without adding the finalizer and block-move annotation", func(t *testing.T) {
+		g := NewWithT(t)
+		c := newAROControlPlaneTestClient(nil, newControlPlane())
+		calls := &fakeServiceCalls{}
+
+		result, err := reconcileAROControlPlane(t, c, fakeAROControlPlaneService(controlPlaneReady, nil, calls))
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result).To(Equal(ctrl.Result{}))
+		cp := getAROControlPlane(g, c)
+		g.Expect(cp.Finalizers).To(BeEmpty())
+		g.Expect(cp.Annotations).NotTo(HaveKey(clusterctlv1.BlockMoveAnnotation))
+		g.Expect(calls.reconciled).To(BeZero())
+	})
+
+	t.Run("persists the finalizer and block-move annotation first", func(t *testing.T) {
+		g := NewWithT(t)
+		c := newAROControlPlaneTestClient(createCluster(testClusterName, testNamespace, false), newControlPlane())
+		calls := &fakeServiceCalls{}
+
+		result, err := reconcileAROControlPlane(t, c, fakeAROControlPlaneService(controlPlaneReady, nil, calls))
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result).To(Equal(ctrl.Result{Requeue: true}))
+		cp := getAROControlPlane(g, c)
+		g.Expect(cp.Finalizers).To(ContainElement(cplane.AROControlPlaneFinalizer))
+		g.Expect(cp.Annotations).To(HaveKeyWithValue(clusterctlv1.BlockMoveAnnotation, "true"))
+		g.Expect(calls.reconciled).To(BeZero(), "the resources must not be applied before the finalizer is persisted")
+	})
+}
+
+func TestAROControlPlaneReconciler_Pause(t *testing.T) {
+	testCases := []struct {
+		name            string
+		pausedCluster   bool
+		pauseAnnotation bool
+	}{
+		{name: "paused cluster", pausedCluster: true},
+		{name: "pause annotation", pauseAnnotation: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			cp := createControlPlane(testControlPlaneName, testNamespace, nil, tc.pauseAnnotation)
+			cp.Status.Ready = true
+			c := newAROControlPlaneTestClient(createCluster(testClusterName, testNamespace, tc.pausedCluster), cp)
+			calls := &fakeServiceCalls{}
+
+			result, err := reconcileAROControlPlane(t, c, fakeAROControlPlaneService(waitingForInfrastructure, nil, calls))
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result).To(Equal(ctrl.Result{}))
+			g.Expect(calls.paused).To(Equal(1))
+			g.Expect(calls.reconciled).To(BeZero())
+
+			paused := getAROControlPlane(g, c)
+			g.Expect(paused.Annotations).NotTo(HaveKey(clusterctlv1.BlockMoveAnnotation))
+			g.Expect(paused.Status.Ready).To(BeTrue(), "pausing must not change the readiness")
+		})
+	}
+}
+
+func TestAROControlPlaneReconciler_Delete(t *testing.T) {
+	g := NewWithT(t)
+	cp := createControlPlane(testControlPlaneName, testNamespace, &metav1.Time{Time: time.Now()}, false)
+	c := newAROControlPlaneTestClient(createCluster(testClusterName, testNamespace, false), cp)
+	pending := infrav1.ResourceStatus{Resource: infrav1.StatusResource{Group: aroHCPGroup, Version: "v20260901preview", Kind: scope.HcpClusterKindName, Name: "test-hcp-cluster"}}
+
+	// An owned resource is still being deleted.
+	result, err := reconcileAROControlPlane(t, c, fakeAROControlPlaneService(serviceState{}, nil, nil, pending))
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result).To(Equal(ctrl.Result{RequeueAfter: aroControlPlaneDeleteRequeueAfter}))
+	deleting := getAROControlPlane(g, c)
+	g.Expect(deleting.Finalizers).To(ContainElement(cplane.AROControlPlaneFinalizer))
+	g.Expect(deleting.Status.Resources).To(ConsistOf(pending))
+
+	// The resources are gone, so the finalizer is removed and the control plane deleted.
+	result, err = reconcileAROControlPlane(t, c, fakeAROControlPlaneService(serviceState{}, nil, nil))
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(result).To(Equal(ctrl.Result{}))
+	err = c.Get(t.Context(), client.ObjectKey{Name: testControlPlaneName, Namespace: testNamespace}, &cplane.AROControlPlane{})
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the finalizer removal must be persisted, got %v", err)
+}
+
+func TestAROControlPlaneReconciler_DeleteError(t *testing.T) {
+	g := NewWithT(t)
+	cp := createControlPlane(testControlPlaneName, testNamespace, &metav1.Time{Time: time.Now()}, false)
+	c := newAROControlPlaneTestClient(createCluster(testClusterName, testNamespace, false), cp)
+	newService := func(*scope.AROControlPlaneScope) *aroControlPlaneService {
+		return &aroControlPlaneService{Delete: func(context.Context) error { return errors.New("delete error") }}
+	}
+
+	_, err := reconcileAROControlPlane(t, c, newService)
+	g.Expect(err).To(MatchError(ContainSubstring("delete error")))
+	g.Expect(getAROControlPlane(g, c).Finalizers).To(ContainElement(cplane.AROControlPlaneFinalizer))
 }
 
 func TestAROControlPlaneReconciler_clusterToAROControlPlane(t *testing.T) {
@@ -435,64 +577,6 @@ func TestAROControlPlaneReconciler_hcpOpenShiftClusterSecretToAROControlPlane(t 
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
 			g.Expect(reconciler.hcpOpenShiftClusterSecretToAROControlPlane(t.Context(), tc.secret)).To(Equal(tc.expectedRequests))
-		})
-	}
-}
-
-func TestAROControlPlaneReconciler_reconcileDelete(t *testing.T) {
-	testCases := []struct {
-		name            string
-		deleteErr       error
-		expectedResult  ctrl.Result
-		expectedError   bool
-		expectFinalizer bool
-	}{
-		{
-			name:           "successful deletion removes the finalizer",
-			expectedResult: ctrl.Result{},
-		},
-		{
-			name:            "deletion with transient error",
-			deleteErr:       azure.WithTransientError(errors.New("transient delete error"), 30*time.Second),
-			expectedResult:  ctrl.Result{RequeueAfter: 30 * time.Second},
-			expectFinalizer: true,
-		},
-		{
-			name:            "deletion with error",
-			deleteErr:       errors.New("delete error"),
-			expectedError:   true,
-			expectFinalizer: true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			g := NewWithT(t)
-			cp := createControlPlane(testControlPlaneName, testNamespace, &metav1.Time{Time: time.Now()}, false)
-			aroScope, err := scope.NewAROControlPlaneScope(scope.AROControlPlaneScopeParams{
-				Client:       fake.NewClientBuilder().WithScheme(aroControlPlaneTestScheme()).Build(),
-				ControlPlane: cp,
-			})
-			g.Expect(err).NotTo(HaveOccurred())
-
-			reconciler := &AROControlPlaneReconciler{
-				getNewAROControlPlaneReconciler: func(*scope.AROControlPlaneScope) *aroControlPlaneService {
-					return &aroControlPlaneService{Delete: func(context.Context) error { return tc.deleteErr }}
-				},
-			}
-
-			result, err := reconciler.reconcileDelete(t.Context(), aroScope)
-			if tc.expectedError {
-				g.Expect(err).To(HaveOccurred())
-			} else {
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(result).To(Equal(tc.expectedResult))
-			}
-			if tc.expectFinalizer {
-				g.Expect(cp.Finalizers).To(ContainElement(cplane.AROControlPlaneFinalizer))
-			} else {
-				g.Expect(cp.Finalizers).NotTo(ContainElement(cplane.AROControlPlaneFinalizer))
-			}
 		})
 	}
 }

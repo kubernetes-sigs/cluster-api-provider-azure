@@ -112,21 +112,20 @@ func setHcpOpenShiftClusterCredentials(_ context.Context, cluster *clusterv1.Clu
 		return nil
 	}
 
-	// Set default admin credentials. CAPZ reads them and writes the <cluster>-kubeconfig Secret CAPI expects.
-	secrets := map[string]interface{}{
-		adminCredentialsField: map[string]interface{}{
-			"name":         HcpOpenShiftClusterKubeconfigSecretName(cluster.Name),
-			secretKeyField: secret.KubeconfigDataName,
-		},
+	// Set default admin credentials. CAPZ reads them and writes the <cluster>-kubeconfig Secret CAPI expects. Only
+	// adminCredentials is set, so other Secrets the user exports in spec.operatorSpec.secrets are kept.
+	adminCredentials := map[string]interface{}{
+		"name":         HcpOpenShiftClusterKubeconfigSecretName(cluster.Name),
+		secretKeyField: secret.KubeconfigDataName,
 	}
 
 	setCreds := mutation{
-		location: hcpClusterPath + ".spec.operatorSpec.secrets",
-		val:      secrets,
+		location: hcpClusterPath + ".spec.operatorSpec.secrets." + adminCredentialsField,
+		val:      adminCredentials,
 		reason:   missingCredentialsReason,
 	}
 	logMutation(log, setCreds)
-	return unstructured.SetNestedMap(hcpCluster.UnstructuredContent(), secrets, "spec", "operatorSpec", "secrets")
+	return unstructured.SetNestedMap(hcpCluster.UnstructuredContent(), adminCredentials, "spec", "operatorSpec", "secrets", adminCredentialsField)
 }
 
 func setExternalAuthOwner(_ context.Context, externalAuth *unstructured.Unstructured, hcpClusterName, externalAuthPath string, log logr.Logger) error {

@@ -84,6 +84,18 @@ func TestSetHcpOpenShiftClusterDefaults(t *testing.T) {
 			expectedSecrets: defaultSecrets,
 		},
 		{
+			name: "defaults only the admin credentials, keeping other Secret exports",
+			resources: []*unstructured.Unstructured{hcpOpenShiftClusterUnstructured(map[string]interface{}{
+				"operatorSpec": map[string]interface{}{"secrets": map[string]interface{}{
+					"otherExport": credentials("other", "value"),
+				}},
+			})},
+			expectedSecrets: map[string]interface{}{
+				adminCredentialsField: credentials("test-cluster-admin-kubeconfig", "value"),
+				"otherExport":         credentials("other", "value"),
+			},
+		},
+		{
 			name: "keeps user defined admin credentials",
 			resources: []*unstructured.Unstructured{hcpOpenShiftClusterUnstructured(map[string]interface{}{
 				"operatorSpec": map[string]interface{}{"secrets": map[string]interface{}{

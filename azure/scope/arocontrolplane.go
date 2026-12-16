@@ -27,20 +27,8 @@ import (
 	cplane "sigs.k8s.io/cluster-api-provider-azure/exp/api/controlplane/v1beta2"
 )
 
-// Azure provisioning states for ARO HCP resources.
-const (
-	// ProvisioningStateUpdating indicates the resource is being updated.
-	ProvisioningStateUpdating = "Updating"
-	// ProvisioningStateFailed indicates the resource provisioning has failed.
-	ProvisioningStateFailed = "Failed"
-
-	// HcpClusterKindName is the kind of the ASO HcpOpenShiftCluster resource.
-	HcpClusterKindName = "HcpOpenShiftCluster"
-	// HcpNodePoolKindName is the kind of the ASO HcpOpenShiftClustersNodePool resource.
-	HcpNodePoolKindName = "HcpOpenShiftClustersNodePool"
-	// HypershiftNodePoolLabelKey is the node label HyperShift sets to the name of the node pool.
-	HypershiftNodePoolLabelKey = "hypershift.openshift.io/nodePool"
-)
+// HcpClusterKindName is the kind of the ASO HcpOpenShiftCluster resource.
+const HcpClusterKindName = "HcpOpenShiftCluster"
 
 // AROControlPlaneScopeParams defines the input parameters used to create a new Scope.
 type AROControlPlaneScopeParams struct {
@@ -81,19 +69,6 @@ func (s *AROControlPlaneScope) MakeEmptyKubeConfigSecret() corev1.Secret {
 				*metav1.NewControllerRef(s.ControlPlane, cplane.GroupVersion.WithKind(cplane.AROControlPlaneKind)),
 			},
 			Labels: map[string]string{clusterv1.ClusterNameLabel: s.Cluster.Name},
-		},
-	}
-}
-
-// MakeClusterCA returns a cluster CA Secret for the managed control plane.
-func (s *AROControlPlaneScope) MakeClusterCA() *corev1.Secret {
-	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      secret.Name(s.Cluster.Name, secret.ClusterCA),
-			Namespace: s.Cluster.Namespace,
-			OwnerReferences: []metav1.OwnerReference{
-				*metav1.NewControllerRef(s.ControlPlane, cplane.GroupVersion.WithKind(cplane.AROControlPlaneKind)),
-			},
 		},
 	}
 }

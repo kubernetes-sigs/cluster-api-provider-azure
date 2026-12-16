@@ -156,10 +156,11 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 			wantErr: "spec.identityRef.name",
 		},
 		{
-			name: "KMS-like spec on a resource from another group is not checked",
+			name: "HcpOpenShiftCluster kind from another group",
 			cp: newAROControlPlane(nil,
 				hcpCluster(aroAPIVersion, nil),
 				hcpCluster("example.redhatopenshift.azure.com.evil/v1", kmsSpec(nil))),
+			wantErr: `spec.resources[1].kind: Unsupported value: "HcpOpenShiftCluster.example.redhatopenshift.azure.com.evil"`,
 		},
 		{
 			name: "KMS-like spec on another kind is not checked",
@@ -197,13 +198,48 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 			wantErr: "spec.resources[0].apiVersion",
 		},
 		{
-			name: "HcpOpenShiftCluster with companion resources",
+			name: "HcpOpenShiftCluster with an ExternalAuth",
+			cp: newAROControlPlane(nil,
+				hcpCluster(aroAPIVersion, nil),
+				rawResource(map[string]any{
+					"apiVersion": aroAPIVersion, "kind": "HcpOpenShiftClustersExternalAuth",
+					"metadata": map[string]any{"name": "external-auth"},
+				})),
+		},
+		{
+			name: "infrastructure resource",
 			cp: newAROControlPlane(nil,
 				rawResource(map[string]any{
 					"apiVersion": "managedidentity.azure.com/v1api20230131", "kind": "UserAssignedIdentity",
 					"metadata": map[string]any{"name": "identity"},
 				}),
 				hcpCluster(aroAPIVersion, nil)),
+			wantErr: `spec.resources[0].kind: Unsupported value: "UserAssignedIdentity.managedidentity.azure.com"`,
+		},
+		{
+			name: "node pool",
+			cp: newAROControlPlane(nil,
+				hcpCluster(aroAPIVersion, nil),
+				rawResource(map[string]any{
+					"apiVersion": aroAPIVersion, "kind": "HcpOpenShiftClustersNodePool",
+					"metadata": map[string]any{"name": "pool"},
+				})),
+			wantErr: "spec.resources[1].kind: Unsupported value",
+		},
+		{
+			name: "resource in another namespace",
+			cp: newAROControlPlane(nil, rawResource(map[string]any{
+				"apiVersion": aroAPIVersion, "kind": "HcpOpenShiftCluster",
+				"metadata": map[string]any{"name": "cluster", "namespace": "other"},
+			})),
+			wantErr: "spec.resources[0].metadata.namespace",
+		},
+		{
+			name: "resource in the AROControlPlane namespace",
+			cp: newAROControlPlane(nil, rawResource(map[string]any{
+				"apiVersion": aroAPIVersion, "kind": "HcpOpenShiftCluster",
+				"metadata": map[string]any{"name": "cluster", "namespace": "default"},
+			})),
 		},
 		{
 			name: "reserved word in the HcpOpenShiftCluster name",
