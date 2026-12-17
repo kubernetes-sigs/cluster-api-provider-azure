@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	. "github.com/onsi/gomega"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilfeature "k8s.io/component-base/featuregate/testing"
@@ -65,12 +64,11 @@ func kmsSpec(activeKey map[string]any) map[string]any {
 	}}}}
 }
 
-func newAROControlPlane(identityRef *corev1.ObjectReference, resources ...runtime.RawExtension) *controlplanev1beta2.AROControlPlane {
+func newAROControlPlane(resources ...runtime.RawExtension) *controlplanev1beta2.AROControlPlane {
 	return &controlplanev1beta2.AROControlPlane{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-cp", Namespace: "default"},
 		Spec: controlplanev1beta2.AROControlPlaneSpec{
-			IdentityRef: identityRef,
-			Resources:   resources,
+			Resources: resources,
 		},
 	}
 }
@@ -78,14 +76,13 @@ func newAROControlPlane(identityRef *corev1.ObjectReference, resources ...runtim
 func TestAROControlPlaneWebhook_FeatureGate(t *testing.T) {
 	g := NewWithT(t)
 	utilfeature.SetFeatureGateDuringTest(t, feature.Gates, feature.ARO, false)
-	cp := newAROControlPlane(nil, hcpCluster("redhatopenshift.azure.com/v20260901preview", nil))
+	cp := newAROControlPlane(hcpCluster("redhatopenshift.azure.com/v20260901preview", nil))
 	_, err := (&AROControlPlaneWebhook{}).ValidateCreate(t.Context(), cp)
 	g.Expect(err).To(MatchError(ContainSubstring("ARO feature flag is enabled")))
 }
 
 func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 	const aroAPIVersion = "redhatopenshift.azure.com/v20260901preview"
-	identity := &corev1.ObjectReference{Name: "identity"}
 
 	tests := []struct {
 		name    string
@@ -94,77 +91,67 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 	}{
 		{
 			name:    "omitted resources",
-			cp:      newAROControlPlane(nil),
+			cp:      newAROControlPlane(),
 			wantErr: "at least one resource must be specified",
 		},
 		{
 			name:    "explicit empty resources",
-			cp:      newAROControlPlane(nil, []runtime.RawExtension{}...),
+			cp:      newAROControlPlane([]runtime.RawExtension{}...),
 			wantErr: "at least one resource must be specified",
 		},
 		{
 			name: "no KMS",
-			cp:   newAROControlPlane(nil, hcpCluster(aroAPIVersion, map[string]any{"location": "eastus"})),
+			cp:   newAROControlPlane(hcpCluster(aroAPIVersion, map[string]any{"location": "eastus"})),
 		},
 		{
 			name:    "KMS without activeKey",
-			cp:      newAROControlPlane(nil, hcpCluster(aroAPIVersion, kmsSpec(nil))),
+			cp:      newAROControlPlane(hcpCluster(aroAPIVersion, kmsSpec(nil))),
 			wantErr: kmsPath,
 		},
 		{
 			name:    "KMS without activeKey.version",
-			cp:      newAROControlPlane(nil, hcpCluster(aroAPIVersion, kmsSpec(map[string]any{"name": "key"}))),
+			cp:      newAROControlPlane(hcpCluster(aroAPIVersion, kmsSpec(map[string]any{"name": "key"}))),
 			wantErr: kmsPath + ".version",
 		},
 		{
 			name:    "KMS with an empty activeKey.version",
-			cp:      newAROControlPlane(nil, hcpCluster(aroAPIVersion, kmsSpec(map[string]any{"name": "key", "version": ""}))),
+			cp:      newAROControlPlane(hcpCluster(aroAPIVersion, kmsSpec(map[string]any{"name": "key", "version": ""}))),
 			wantErr: kmsPath + ".version",
 		},
 		{
 			name:    "KMS without activeKey.name",
-			cp:      newAROControlPlane(nil, hcpCluster(aroAPIVersion, kmsSpec(map[string]any{"version": "v1"}))),
+			cp:      newAROControlPlane(hcpCluster(aroAPIVersion, kmsSpec(map[string]any{"version": "v1"}))),
 			wantErr: kmsPath + ".name",
 		},
 		{
 			name: "KMS with activeKey.name and activeKey.version",
-			cp:   newAROControlPlane(nil, hcpCluster(aroAPIVersion, kmsSpec(map[string]any{"name": "key", "version": "v1"}))),
+			cp:   newAROControlPlane(hcpCluster(aroAPIVersion, kmsSpec(map[string]any{"name": "key", "version": "v1"}))),
 		},
 		{
 			name: "KMS with activeKey name and version imported from a ConfigMap",
-			cp: newAROControlPlane(nil, hcpCluster(aroAPIVersion, kmsSpec(map[string]any{
+			cp: newAROControlPlane(hcpCluster(aroAPIVersion, kmsSpec(map[string]any{
 				"nameFromConfig":    map[string]any{"name": "etcd-key", "key": "name"},
 				"versionFromConfig": map[string]any{"name": "etcd-key", "key": "version"},
 			}))),
 		},
 		{
 			name: "KMS with an incomplete activeKey.versionFromConfig",
-			cp: newAROControlPlane(nil, hcpCluster(aroAPIVersion, kmsSpec(map[string]any{
+			cp: newAROControlPlane(hcpCluster(aroAPIVersion, kmsSpec(map[string]any{
 				"name":              "key",
 				"versionFromConfig": map[string]any{"name": "etcd-key"},
 			}))),
 			wantErr: kmsPath + ".version",
 		},
 		{
-			name:    "KMS with a named identityRef still requires the key version",
-			cp:      newAROControlPlane(identity, hcpCluster(aroAPIVersion, kmsSpec(map[string]any{"name": "key"}))),
-			wantErr: kmsPath + ".version",
-		},
-		{
-			name:    "identityRef with an empty name",
-			cp:      newAROControlPlane(&corev1.ObjectReference{}, hcpCluster(aroAPIVersion, nil)),
-			wantErr: "spec.identityRef.name",
-		},
-		{
 			name: "HcpOpenShiftCluster kind from another group",
-			cp: newAROControlPlane(nil,
+			cp: newAROControlPlane(
 				hcpCluster(aroAPIVersion, nil),
 				hcpCluster("example.redhatopenshift.azure.com.evil/v1", kmsSpec(nil))),
 			wantErr: `spec.resources[1].kind: Unsupported value: "HcpOpenShiftCluster.example.redhatopenshift.azure.com.evil"`,
 		},
 		{
 			name: "KMS-like spec on another kind is not checked",
-			cp: newAROControlPlane(nil,
+			cp: newAROControlPlane(
 				hcpCluster(aroAPIVersion, nil),
 				rawResource(map[string]any{
 					"apiVersion": aroAPIVersion, "kind": "HcpOpenShiftClustersExternalAuth",
@@ -173,7 +160,7 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 		},
 		{
 			name: "companion resources only",
-			cp: newAROControlPlane(nil, rawResource(map[string]any{
+			cp: newAROControlPlane(rawResource(map[string]any{
 				"apiVersion": "managedidentity.azure.com/v1api20230131", "kind": "UserAssignedIdentity",
 				"metadata": map[string]any{"name": "identity"},
 			})),
@@ -181,12 +168,12 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 		},
 		{
 			name:    "HcpOpenShiftCluster from another group only",
-			cp:      newAROControlPlane(nil, hcpCluster("example.redhatopenshift.azure.com.evil/v1", nil)),
+			cp:      newAROControlPlane(hcpCluster("example.redhatopenshift.azure.com.evil/v1", nil)),
 			wantErr: "at least one HcpOpenShiftCluster resource",
 		},
 		{
 			name: "misspelled HcpOpenShiftCluster kind",
-			cp: newAROControlPlane(nil, rawResource(map[string]any{
+			cp: newAROControlPlane(rawResource(map[string]any{
 				"apiVersion": aroAPIVersion, "kind": "HcpOpenshiftCluster",
 				"metadata": map[string]any{"name": "cluster"},
 			})),
@@ -194,12 +181,12 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 		},
 		{
 			name:    "malformed entry is reported instead of the missing HcpOpenShiftCluster",
-			cp:      newAROControlPlane(nil, runtime.RawExtension{Raw: []byte(`{"kind":"HcpOpenShiftCluster"}`)}),
+			cp:      newAROControlPlane(runtime.RawExtension{Raw: []byte(`{"kind":"HcpOpenShiftCluster"}`)}),
 			wantErr: "spec.resources[0].apiVersion",
 		},
 		{
 			name: "HcpOpenShiftCluster with an ExternalAuth",
-			cp: newAROControlPlane(nil,
+			cp: newAROControlPlane(
 				hcpCluster(aroAPIVersion, nil),
 				rawResource(map[string]any{
 					"apiVersion": aroAPIVersion, "kind": "HcpOpenShiftClustersExternalAuth",
@@ -208,7 +195,7 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 		},
 		{
 			name: "infrastructure resource",
-			cp: newAROControlPlane(nil,
+			cp: newAROControlPlane(
 				rawResource(map[string]any{
 					"apiVersion": "managedidentity.azure.com/v1api20230131", "kind": "UserAssignedIdentity",
 					"metadata": map[string]any{"name": "identity"},
@@ -218,7 +205,7 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 		},
 		{
 			name: "node pool",
-			cp: newAROControlPlane(nil,
+			cp: newAROControlPlane(
 				hcpCluster(aroAPIVersion, nil),
 				rawResource(map[string]any{
 					"apiVersion": aroAPIVersion, "kind": "HcpOpenShiftClustersNodePool",
@@ -228,7 +215,7 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 		},
 		{
 			name: "resource in another namespace",
-			cp: newAROControlPlane(nil, rawResource(map[string]any{
+			cp: newAROControlPlane(rawResource(map[string]any{
 				"apiVersion": aroAPIVersion, "kind": "HcpOpenShiftCluster",
 				"metadata": map[string]any{"name": "cluster", "namespace": "other"},
 			})),
@@ -236,14 +223,14 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 		},
 		{
 			name: "resource in the AROControlPlane namespace",
-			cp: newAROControlPlane(nil, rawResource(map[string]any{
+			cp: newAROControlPlane(rawResource(map[string]any{
 				"apiVersion": aroAPIVersion, "kind": "HcpOpenShiftCluster",
 				"metadata": map[string]any{"name": "cluster", "namespace": "default"},
 			})),
 		},
 		{
 			name: "reserved word in the HcpOpenShiftCluster name",
-			cp: newAROControlPlane(nil, rawResource(map[string]any{
+			cp: newAROControlPlane(rawResource(map[string]any{
 				"apiVersion": aroAPIVersion, "kind": "HcpOpenShiftCluster",
 				"metadata": map[string]any{"name": "my-windows-cluster"},
 			})),
@@ -251,7 +238,7 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 		},
 		{
 			name: "reserved word in the HcpOpenShiftCluster azureName",
-			cp: newAROControlPlane(nil, rawResource(map[string]any{
+			cp: newAROControlPlane(rawResource(map[string]any{
 				"apiVersion": aroAPIVersion, "kind": "HcpOpenShiftCluster",
 				"metadata": map[string]any{"name": "ok"}, "spec": map[string]any{"azureName": "Microsoft1"},
 			})),
@@ -259,7 +246,7 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 		},
 		{
 			name: "azureName overrides a reserved word in metadata.name",
-			cp: newAROControlPlane(nil, rawResource(map[string]any{
+			cp: newAROControlPlane(rawResource(map[string]any{
 				"apiVersion": aroAPIVersion, "kind": "HcpOpenShiftCluster",
 				"metadata": map[string]any{"name": "windows"}, "spec": map[string]any{"azureName": "fine"},
 			})),
@@ -267,7 +254,7 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 		{
 			name: "reserved word in the AROControlPlane name is allowed",
 			cp: func() *controlplanev1beta2.AROControlPlane {
-				cp := newAROControlPlane(nil, hcpCluster(aroAPIVersion, nil))
+				cp := newAROControlPlane(hcpCluster(aroAPIVersion, nil))
 				cp.Name = "microsoft-cp"
 				return cp
 			}(),
@@ -287,7 +274,7 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 		})
 		t.Run("update: "+tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-			oldObj := newAROControlPlane(nil, hcpCluster(aroAPIVersion, map[string]any{"location": "westus"}))
+			oldObj := newAROControlPlane(hcpCluster(aroAPIVersion, map[string]any{"location": "westus"}))
 			_, err := (&AROControlPlaneWebhook{}).ValidateUpdate(t.Context(), oldObj, tc.cp)
 			if tc.wantErr != "" {
 				g.Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
@@ -300,7 +287,7 @@ func TestAROControlPlaneWebhook_Validate(t *testing.T) {
 
 func TestAROControlPlaneWebhook_UpdateMetadataOnly(t *testing.T) {
 	g := NewWithT(t)
-	oldObj := newAROControlPlane(nil, hcpCluster("redhatopenshift.azure.com/v20260901preview", kmsSpec(nil)))
+	oldObj := newAROControlPlane(hcpCluster("redhatopenshift.azure.com/v20260901preview", kmsSpec(nil)))
 	newObj := oldObj.DeepCopy()
 	newObj.Finalizers = []string{"x"}
 	_, err := (&AROControlPlaneWebhook{}).ValidateUpdate(t.Context(), oldObj, newObj)

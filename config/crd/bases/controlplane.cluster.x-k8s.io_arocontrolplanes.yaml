@@ -76,61 +76,6 @@ spec:
 
                   [ASO docs]: https://azure.github.io/azure-service-operator/guide/aso-controller-settings-options/
                 type: string
-              identityRef:
-                description: |-
-                  IdentityRef is a reference to an identity to be used when reconciling the aro control plane.
-                  This field is optional. When set, CAPZ will initialize Azure SDK credentials and perform
-                  Key Vault operations (create encryption keys, propagate key versions).
-
-                  IMPORTANT: Even when identityRef is set, the Vault resource must be declared in
-                  AROCluster.spec.resources[] so ASO can create the vault. CAPZ will only create the
-                  encryption KEY inside the existing vault - it does not create the vault itself.
-
-                  When NOT set (ASO credential-based mode), ASO handles authentication via
-                  serviceoperator.azure.com/credential-from annotations, and customers must manually
-                  create both the vault AND encryption key via ASO and specify the keyVersion in
-                  HcpOpenShiftCluster spec.
-                properties:
-                  apiVersion:
-                    description: API version of the referent.
-                    type: string
-                  fieldPath:
-                    description: |-
-                      If referring to a piece of an object instead of an entire object, this string
-                      should contain a valid JSON/Go field access statement, such as desiredState.manifest.containers[2].
-                      For example, if the object reference is to a container within a pod, this would take on a value like:
-                      "spec.containers{name}" (where "name" refers to the name of the container that triggered
-                      the event) or if no container name is specified "spec.containers[2]" (container with
-                      index 2 in this pod). This syntax is chosen only to have some well-defined way of
-                      referencing a part of an object.
-                    type: string
-                  kind:
-                    description: |-
-                      Kind of the referent.
-                      More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
-                    type: string
-                  name:
-                    description: |-
-                      Name of the referent.
-                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
-                    type: string
-                  namespace:
-                    description: |-
-                      Namespace of the referent.
-                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/
-                    type: string
-                  resourceVersion:
-                    description: |-
-                      Specific resourceVersion to which this reference is made, if any.
-                      More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#concurrency-control-and-consistency
-                    type: string
-                  uid:
-                    description: |-
-                      UID of the referent.
-                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#uids
-                    type: string
-                type: object
-                x-kubernetes-map-type: atomic
               resources:
                 description: |-
                   Resources are embedded ASO resources to be managed by this AROControlPlane.
@@ -149,9 +94,8 @@ spec:
               subscriptionID:
                 description: |-
                   SubscriptionID is the GUID of the Azure subscription that owns this cluster.
-                  It is needed when identityRef is set, so CAPZ can call Azure APIs and construct ARM resource IDs.
-                  With ASO credential-based authentication (identityRef unset), CAPZ makes no Azure API calls and
-                  this field can be omitted.
+                  ASO authenticates with the serviceoperator.azure.com/credential-from annotations on the resources, and
+                  CAPZ makes no Azure API calls for the control plane, so this field can be omitted.
                 type: string
             required:
             - resources

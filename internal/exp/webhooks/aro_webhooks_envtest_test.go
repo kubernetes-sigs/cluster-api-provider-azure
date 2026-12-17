@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilfeature "k8s.io/component-base/featuregate/testing"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -115,7 +116,7 @@ func TestAROWebhooksWithShippedManifests(t *testing.T) {
 		}
 	}
 	newControlPlane := func(name string) *controlplanev1beta2.AROControlPlane {
-		cp := newAROControlPlane(nil, hcpCluster("redhatopenshift.azure.com/v20260901preview", nil))
+		cp := newAROControlPlane(hcpCluster("redhatopenshift.azure.com/v20260901preview", nil))
 		cp.Name, cp.Namespace = name, ns.Name
 		return cp
 	}
@@ -149,6 +150,25 @@ func TestAROWebhooksWithShippedManifests(t *testing.T) {
 		g.Expect(c.Create(ctx, cluster)).To(Succeed())
 		g.Expect(c.Create(ctx, mp)).To(Succeed())
 		g.Expect(c.Create(ctx, cp)).To(Succeed())
+	})
+
+	t.Run("the removed spec.identityRef is rejected as an unknown field", func(t *testing.T) {
+		g := NewWithT(t)
+		utilfeature.SetFeatureGateDuringTest(t, feature.Gates, feature.ARO, true)
+		// The typed AROControlPlane can no longer set identityRef, so submit an otherwise valid object as written by
+		// a client of an earlier CAPZ version.
+		content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(newControlPlane("legacy-identity-ref"))
+		g.Expect(err).NotTo(HaveOccurred())
+		legacy := &unstructured.Unstructured{Object: content}
+		legacy.SetGroupVersionKind(controlplanev1beta2.GroupVersion.WithKind("AROControlPlane"))
+		g.Expect(unstructured.SetNestedMap(legacy.Object, map[string]any{
+			"kind":      "AzureClusterIdentity",
+			"name":      "aro-identity",
+			"namespace": ns.Name,
+		}, "spec", "identityRef")).To(Succeed())
+
+		err = c.Create(ctx, legacy, client.FieldValidation(metav1.FieldValidationStrict))
+		g.Expect(err).To(MatchError(ContainSubstring(`unknown field "spec.identityRef"`)))
 	})
 
 	t.Run("existing objects can be cleaned up after the gate is disabled", func(t *testing.T) {

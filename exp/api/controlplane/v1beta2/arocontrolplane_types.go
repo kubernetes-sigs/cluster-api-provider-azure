@@ -17,7 +17,6 @@ limitations under the License.
 package v1beta2
 
 import (
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
@@ -39,26 +38,9 @@ type AROControlPlaneSpec struct {
 	// +kubebuilder:validation:MinItems=1
 	Resources []runtime.RawExtension `json:"resources"`
 
-	// IdentityRef is a reference to an identity to be used when reconciling the aro control plane.
-	// This field is optional. When set, CAPZ will initialize Azure SDK credentials and perform
-	// Key Vault operations (create encryption keys, propagate key versions).
-	//
-	// IMPORTANT: Even when identityRef is set, the Vault resource must be declared in
-	// AROCluster.spec.resources[] so ASO can create the vault. CAPZ will only create the
-	// encryption KEY inside the existing vault - it does not create the vault itself.
-	//
-	// When NOT set (ASO credential-based mode), ASO handles authentication via
-	// serviceoperator.azure.com/credential-from annotations, and customers must manually
-	// create both the vault AND encryption key via ASO and specify the keyVersion in
-	// HcpOpenShiftCluster spec.
-	//
-	// +optional
-	IdentityRef *corev1.ObjectReference `json:"identityRef,omitempty"`
-
 	// SubscriptionID is the GUID of the Azure subscription that owns this cluster.
-	// It is needed when identityRef is set, so CAPZ can call Azure APIs and construct ARM resource IDs.
-	// With ASO credential-based authentication (identityRef unset), CAPZ makes no Azure API calls and
-	// this field can be omitted.
+	// ASO authenticates with the serviceoperator.azure.com/credential-from annotations on the resources, and
+	// CAPZ makes no Azure API calls for the control plane, so this field can be omitted.
 	//
 	// +optional
 	SubscriptionID string `json:"subscriptionID,omitempty"`

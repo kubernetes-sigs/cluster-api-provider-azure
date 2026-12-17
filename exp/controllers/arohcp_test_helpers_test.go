@@ -17,7 +17,6 @@ limitations under the License.
 package controllers
 
 import (
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -67,11 +66,6 @@ func createControlPlane(name string, namespace string, deletionTimestamp *metav1
 					"version": {"id": "4.21", "channelGroup": "stable"}
 				}}
 			}`)}},
-			IdentityRef: &corev1.ObjectReference{
-				Name:      "test-identity",
-				Namespace: namespace,
-				Kind:      "AzureClusterIdentity",
-			},
 		},
 	}
 
