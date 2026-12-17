@@ -58,7 +58,7 @@ The development branch builds against Cluster API v1.15. CAPZ resources that imp
 
 ### Kubernetes Versions
 
-CAPI v1.15 supports Kubernetes v1.34–v1.37 for management clusters and v1.32–v1.37 for workload clusters. See the [CAPI Kubernetes version matrix](https://cluster-api.sigs.k8s.io/reference/versions.html#supported-kubernetes-versions) for other CAPI releases.
+CAPI v1.15 supports Kubernetes v1.34–v1.38 for management clusters and v1.32–v1.38 for workload clusters (v1.38 requires CAPI v1.15.1 or later). See the [CAPI Kubernetes version matrix](https://cluster-api.sigs.k8s.io/reference/versions.html#supported-kubernetes-versions) for other CAPI releases.
 
 #### Managed Clusters (AKS)
 
