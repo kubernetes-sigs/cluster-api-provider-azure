@@ -169,15 +169,34 @@ func TestControlPlaneTemplateUpdateWebhook(t *testing.T) {
 			name: "length of AADProfile.AdminGroupObjectIDs cannot be zero",
 			oldControlPlaneTemplate: getAzureManagedControlPlaneTemplate(func(cpt *infrav1.AzureManagedControlPlaneTemplate) {
 				cpt.Spec.Template.Spec.AADProfile = &infrav1.AADProfile{
+					Managed:             true,
 					AdminGroupObjectIDs: []string{"foo"},
 				}
 			}),
 			controlPlaneTemplate: getAzureManagedControlPlaneTemplate(func(cpt *infrav1.AzureManagedControlPlaneTemplate) {
 				cpt.Spec.Template.Spec.AADProfile = &infrav1.AADProfile{
+					Managed:             true,
 					AdminGroupObjectIDs: []string{},
 				}
 			}),
 			wantErr: true,
+		},
+		{
+			name: "AADProfile.AdminGroupObjectIDs empty allows metadata-only update",
+			oldControlPlaneTemplate: getAzureManagedControlPlaneTemplate(func(cpt *infrav1.AzureManagedControlPlaneTemplate) {
+				cpt.Spec.Template.Spec.AADProfile = &infrav1.AADProfile{
+					Managed:             true,
+					AdminGroupObjectIDs: []string{},
+				}
+			}),
+			controlPlaneTemplate: getAzureManagedControlPlaneTemplate(func(cpt *infrav1.AzureManagedControlPlaneTemplate) {
+				cpt.Annotations = map[string]string{"example.com/updated": "true"}
+				cpt.Spec.Template.Spec.AADProfile = &infrav1.AADProfile{
+					Managed:             true,
+					AdminGroupObjectIDs: []string{},
+				}
+			}),
+			wantErr: false,
 		},
 		{
 			name: "azuremanagedcontrolplanetemplate OutboundType is immutable",

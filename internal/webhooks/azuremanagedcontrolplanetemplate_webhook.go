@@ -129,7 +129,7 @@ func (mcpw *AzureManagedControlPlaneTemplateWebhook) ValidateUpdate(_ context.Co
 						mcp.Spec.Template.Spec.AADProfile.Managed,
 						"cannot set AADProfile.Managed to false"))
 			}
-			if len(mcp.Spec.Template.Spec.AADProfile.AdminGroupObjectIDs) == 0 {
+			if len(old.Spec.Template.Spec.AADProfile.AdminGroupObjectIDs) > 0 && len(mcp.Spec.Template.Spec.AADProfile.AdminGroupObjectIDs) == 0 {
 				allErrs = append(allErrs,
 					field.Invalid(
 						field.NewPath("spec", "template", "spec", "aadProfile", "adminGroupObjectIDs"),

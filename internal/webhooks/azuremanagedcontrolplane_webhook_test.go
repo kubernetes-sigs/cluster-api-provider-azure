@@ -1642,6 +1642,21 @@ func TestAzureManagedControlPlane_ValidateCreate(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "Managed AADProfile with empty adminGroupObjectIDs",
+			amcp: &infrav1.AzureManagedControlPlane{
+				Spec: infrav1.AzureManagedControlPlaneSpec{
+					AzureManagedControlPlaneClassSpec: infrav1.AzureManagedControlPlaneClassSpec{
+						Version: "v1.21.2",
+						AADProfile: &infrav1.AADProfile{
+							Managed:             true,
+							AdminGroupObjectIDs: []string{},
+						},
+					},
+				},
+			},
+			wantErr: false,
+		},
 	}
 	client := mockClient{ReturnError: false}
 	for _, tc := range tests {
@@ -2392,6 +2407,68 @@ func TestAzureManagedControlPlane_ValidateUpdate(t *testing.T) {
 				},
 			},
 			wantErr: true,
+		},
+		{
+			name: "AzureManagedControlPlane with empty adminGroupObjectIDs can be updated",
+			oldAMCP: &infrav1.AzureManagedControlPlane{
+				Spec: infrav1.AzureManagedControlPlaneSpec{
+					AzureManagedControlPlaneClassSpec: infrav1.AzureManagedControlPlaneClassSpec{
+						Version: "v1.18.0",
+						AADProfile: &infrav1.AADProfile{
+							Managed:             true,
+							AdminGroupObjectIDs: []string{},
+						},
+					},
+				},
+			},
+			amcp: &infrav1.AzureManagedControlPlane{
+				Spec: infrav1.AzureManagedControlPlaneSpec{
+					AzureManagedControlPlaneClassSpec: infrav1.AzureManagedControlPlaneClassSpec{
+						Version: "v1.19.0",
+						AADProfile: &infrav1.AADProfile{
+							Managed:             true,
+							AdminGroupObjectIDs: []string{},
+						},
+					},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "AzureManagedControlPlane with empty adminGroupObjectIDs allows metadata.ownerReferences update",
+			oldAMCP: &infrav1.AzureManagedControlPlane{
+				Spec: infrav1.AzureManagedControlPlaneSpec{
+					AzureManagedControlPlaneClassSpec: infrav1.AzureManagedControlPlaneClassSpec{
+						Version: "v1.18.0",
+						AADProfile: &infrav1.AADProfile{
+							Managed:             true,
+							AdminGroupObjectIDs: []string{},
+						},
+					},
+				},
+			},
+			amcp: &infrav1.AzureManagedControlPlane{
+				ObjectMeta: metav1.ObjectMeta{
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: clusterv1.GroupVersion.String(),
+							Kind:       "Cluster",
+							Name:       "test-cluster",
+							UID:        "00000000-0000-0000-0000-000000000001",
+						},
+					},
+				},
+				Spec: infrav1.AzureManagedControlPlaneSpec{
+					AzureManagedControlPlaneClassSpec: infrav1.AzureManagedControlPlaneClassSpec{
+						Version: "v1.18.0",
+						AADProfile: &infrav1.AADProfile{
+							Managed:             true,
+							AdminGroupObjectIDs: []string{},
+						},
+					},
+				},
+			},
+			wantErr: false,
 		},
 		{
 			name: "AzureManagedControlPlane ManagedAad cannot be disabled",
