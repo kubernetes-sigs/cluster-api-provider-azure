@@ -28,11 +28,12 @@ type AROMachinePoolSpec struct {
 	// Resources are embedded ASO resources to be managed by this AROMachinePool.
 	// This allows you to define the HcpOpenShiftNodePool resource directly using ASO types.
 	//
-	// It must include at least one HcpOpenShiftClustersNodePool resource from the
-	// redhatopenshift.azure.com group; other companion resources are allowed.
+	// It must contain exactly one HcpOpenShiftClustersNodePool resource from the
+	// redhatopenshift.azure.com group, in the namespace of the AROMachinePool.
 	//
 	// +required
 	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=1
 	Resources []runtime.RawExtension `json:"resources"`
 
 	// ProviderIDList are the identification IDs of machine instances provided by the provider.
