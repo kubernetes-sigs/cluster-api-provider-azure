@@ -68,7 +68,7 @@ func (mw *AROControlPlaneWebhook) ValidateDelete(_ context.Context, _ *controlpl
 	return nil, nil
 }
 
-// validateAROControlPlane validates the identity reference and the embedded resources of an AROControlPlane.
+// validateAROControlPlane validates the embedded resources of an AROControlPlane.
 func validateAROControlPlane(m *controlplanev1beta2.AROControlPlane) error {
 	resourcesPath := field.NewPath("spec", "resources")
 	if len(m.Spec.Resources) == 0 {
@@ -76,10 +76,6 @@ func validateAROControlPlane(m *controlplanev1beta2.AROControlPlane) error {
 	}
 
 	var allErrs field.ErrorList
-	if m.Spec.IdentityRef != nil && m.Spec.IdentityRef.Name == "" {
-		allErrs = append(allErrs, field.Invalid(field.NewPath("spec", "identityRef", "name"), m.Spec.IdentityRef.Name, "cannot be empty"))
-	}
-
 	resources, errs := validateEmbeddedResources(m.Spec.Resources, resourcesPath)
 	allErrs = append(allErrs, errs...)
 	hasCluster := false
