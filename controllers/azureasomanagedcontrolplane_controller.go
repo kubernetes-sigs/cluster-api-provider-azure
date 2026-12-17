@@ -385,7 +385,7 @@ func (r *AzureASOManagedControlPlaneReconciler) reconcileDelete(ctx context.Cont
 	defer done()
 	log.V(4).Info("reconciling delete")
 
-	resourceReconciler := r.newResourceReconciler(asoManagedControlPlane, nil)
+	resourceReconciler := r.newResourceReconciler(asoManagedControlPlane, DesiredResourcesForDelete(ctx, asoManagedControlPlane.Spec.Resources))
 	err := resourceReconciler.Delete(ctx)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile resources: %w", err)

@@ -331,7 +331,7 @@ func (r *AzureASOManagedMachinePoolReconciler) reconcileDelete(ctx context.Conte
 	// If the entire cluster is being deleted, this ASO ManagedClustersAgentPool will be deleted with the rest
 	// of the ManagedCluster.
 	if cluster.DeletionTimestamp.IsZero() {
-		resourceReconciler := r.newResourceReconciler(asoManagedMachinePool, nil)
+		resourceReconciler := r.newResourceReconciler(asoManagedMachinePool, DesiredResourcesForDelete(ctx, asoManagedMachinePool.Spec.Resources))
 		err := resourceReconciler.Delete(ctx)
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to reconcile resources: %w", err)

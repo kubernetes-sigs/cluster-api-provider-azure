@@ -305,7 +305,7 @@ func (r *AzureASOManagedClusterReconciler) reconcileDelete(ctx context.Context, 
 	defer done()
 	log.V(4).Info("reconciling delete")
 
-	resourceReconciler := r.newResourceReconciler(asoManagedCluster, nil)
+	resourceReconciler := r.newResourceReconciler(asoManagedCluster, DesiredResourcesForDelete(ctx, asoManagedCluster.Spec.Resources))
 	err := resourceReconciler.Delete(ctx)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to reconcile resources: %w", err)
