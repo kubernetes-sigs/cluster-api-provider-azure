@@ -54,11 +54,11 @@ If you need help with CAPZ, please visit the [#cluster-api-azure][slack] channel
 
 ### Cluster API Versions
 
-Currently, CAPZ is compatible only with the `v1beta1` version of CAPI (v1.0.x). Support for `v1alpha3` (v0.3.x) and `v1alpha4` (v0.4.x) is deprecated and has been removed.
+The development branch builds against Cluster API v1.15. CAPZ resources that implement the `v1beta1` provider contract rely on CAPI v1.15's compatibility support for that contract.
 
 ### Kubernetes Versions
 
-The Azure provider is able to install and manage the [versions of Kubernetes supported by the Cluster API (CAPI) project](https://cluster-api.sigs.k8s.io/reference/versions.html#supported-kubernetes-versions).
+CAPI v1.15 supports Kubernetes v1.34–v1.37 for management clusters and v1.32–v1.37 for workload clusters. See the [CAPI Kubernetes version matrix](https://cluster-api.sigs.k8s.io/reference/versions.html#supported-kubernetes-versions) for other CAPI releases.
 
 #### Managed Clusters (AKS)
 

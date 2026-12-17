@@ -97,7 +97,7 @@ To create a cluster manually, check out the [Cluster API Quick Start](https://cl
 
 ## Creating a CAPZ Management Cluster with CAPI Operator
 
-First, it is a common practice to create a temporary, local bootstrap cluster to deploy the management cluster. You can either use an existing Kubernetes cluster, or create a kind cluster for this purpose.
+First, create a temporary bootstrap cluster or use an existing Kubernetes cluster. CAPI v1.15 supports Kubernetes v1.34 through v1.37 for management clusters.
 
 ```bash
 kind create cluster
@@ -120,13 +120,9 @@ helm install cert-manager jetstack/cert-manager --namespace cert-manager --creat
 Create a `values.yaml` file for the CAPI Operator Helm chart like so:
 
 ```yaml
-core: "cluster-api:v1.14.5"
+core: "cluster-api:v1.15.0"
 infrastructure: "azure:v1.17.2"
 addon: "helm:v0.6.6"
-manager:
-  featureGates:
-    core:
-      ClusterTopology: true
 ```
 
 Install the CAPI Operator:

@@ -397,10 +397,6 @@ linters:
       - linters:
           - staticcheck
         text: 'SA1019: (env|mgr|testEnv).GetEventRecorderFor is deprecated'
-      # Ignore remote.NewClusterClient deprecation pending migration to ClusterCache.
-      - linters:
-          - staticcheck
-        text: 'SA1019: remote.NewClusterClient is deprecated'
       # Ignore CAPZ v1beta1 deprecations (SharedGallery, VMState) still used for backward compatibility.
       - linters:
           - staticcheck

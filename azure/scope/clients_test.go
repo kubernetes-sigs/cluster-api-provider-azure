@@ -17,15 +17,83 @@ limitations under the License.
 package scope
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/cluster-api/controllers/remote"
+	"sigs.k8s.io/cluster-api/util/secret"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"sigs.k8s.io/cluster-api-provider-azure/azure"
 )
+
+const workloadKubeconfig = `apiVersion: v1
+kind: Config
+clusters:
+- name: workload
+  cluster:
+    server: https://workload.example.com
+contexts:
+- name: workload
+  context:
+    cluster: workload
+current-context: workload`
+
+func TestWorkloadRESTConfig(t *testing.T) {
+	for _, source := range []string{MachinePoolMachineScopeName, managedControlPlaneScopeName} {
+		t.Run(source, func(t *testing.T) {
+			g := NewWithT(t)
+			config, err := workloadRESTConfig([]byte(workloadKubeconfig), source)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(config.UserAgent).To(Equal(remote.DefaultClusterAPIUserAgent(source)))
+			g.Expect(config.Timeout).To(Equal(10 * time.Second))
+		})
+	}
+}
+
+func TestGetWorkloadClient(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	key := client.ObjectKey{Namespace: "test", Name: "workload"}
+	scheme := runtime.NewScheme()
+	g.Expect(corev1.AddToScheme(scheme)).To(Succeed())
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	_, err := getWorkloadClient(ctx, MachinePoolMachineScopeName, c, key)
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+	s := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: secret.Name(key.Name, secret.Kubeconfig), Namespace: key.Namespace},
+		Data:       map[string][]byte{secret.KubeconfigDataName: []byte("invalid")},
+	}
+	g.Expect(c.Create(ctx, s)).To(Succeed())
+	_, err = getWorkloadClient(ctx, MachinePoolMachineScopeName, c, key)
+	g.Expect(err).To(MatchError(ContainSubstring("parse kubeconfig for cluster test/workload")))
+
+	s.Data[secret.KubeconfigDataName] = []byte(workloadKubeconfig)
+	g.Expect(c.Update(ctx, s)).To(Succeed())
+	workload, err := getWorkloadClient(ctx, MachinePoolMachineScopeName, c, key)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(workload.Scheme()).To(BeIdenticalTo(c.Scheme()))
+
+	// Malformed CA data parses as kubeconfig but fails when client.New sets up TLS.
+	s.Data[secret.KubeconfigDataName] = bytes.Replace(s.Data[secret.KubeconfigDataName],
+		[]byte("    server:"), []byte("    certificate-authority-data: YmFk\n    server:"), 1)
+	g.Expect(c.Update(ctx, s)).To(Succeed())
+	_, err = getWorkloadClient(ctx, MachinePoolMachineScopeName, c, key)
+	g.Expect(err).To(MatchError(ContainSubstring("create workload client for cluster test/workload:")))
+	g.Expect(errors.Unwrap(err)).To(HaveOccurred())
+}
 
 // validUSSecEnvFile is a sample Azure environment file for the USSec (IL6)
 // cloud. The endpoints use example.com placeholders rather than real IL6
