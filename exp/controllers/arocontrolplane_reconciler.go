@@ -219,6 +219,7 @@ func (s *aroControlPlaneService) reconcile(ctx context.Context) error {
 	// VaultKey) and retries while they are unavailable, so CAPZ applies the resources without waiting for them.
 	resources, err := mutators.ApplyMutators(ctx, s.scope.ControlPlane.Spec.Resources,
 		mutators.SetHcpOpenShiftClusterDefaults(s.scope.Cluster),
+		mutators.SetResourceTags(s.scope.Cluster.Name, s.scope.ControlPlane.CreationTimestamp.Time),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to apply mutators: %w", err)

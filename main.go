@@ -691,6 +691,17 @@ func registerControllers(ctx context.Context, mgr manager.Manager) {
 			setupLog.Error(err, "unable to create controller", "controller", "AROControlPlane")
 			os.Exit(1)
 		}
+		if feature.Gates.Enabled(capifeature.MachinePool) {
+			if err := infrav1controllersexp.NewAROMachinePoolReconciler(
+				mgr.GetClient(),
+				timeouts,
+				watchFilterValue,
+				getWorkloadClusterCache(),
+			).SetupWithManager(ctx, mgr, controller.Options{MaxConcurrentReconciles: azureMachinePoolConcurrency}); err != nil {
+				setupLog.Error(err, "unable to create controller", "controller", "AROMachinePool")
+				os.Exit(1)
+			}
+		}
 	}
 }
 

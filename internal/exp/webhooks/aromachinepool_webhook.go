@@ -66,23 +66,27 @@ func (mw *AROMachinePoolWebhook) ValidateDelete(_ context.Context, _ *infrav1exp
 	return nil, nil
 }
 
-// validateAROMachinePool requires at least one HcpOpenShiftClustersNodePool among the embedded resources.
-// Other companion resources are allowed.
+// validateAROMachinePool requires exactly one HcpOpenShiftClustersNodePool among the embedded resources, in the
+// namespace of the AROMachinePool. An AROMachinePool manages only its node pool: the AROCluster manages the
+// infrastructure it references, and the AROControlPlane the HcpOpenShiftCluster.
 func validateAROMachinePool(m *infrav1exp.AROMachinePool) error {
 	resourcesPath := field.NewPath("spec", "resources")
-	if len(m.Spec.Resources) == 0 {
-		return field.ErrorList{field.Required(resourcesPath, "at least one resource must be specified")}.ToAggregate()
+	if len(m.Spec.Resources) != 1 {
+		return field.ErrorList{field.Invalid(resourcesPath, len(m.Spec.Resources),
+			"exactly one "+hcpOpenShiftClustersNodePoolKind+" resource from the "+aroHCPGroup+" group must be specified")}.ToAggregate()
 	}
 
 	resources, allErrs := validateEmbeddedResources(m.Spec.Resources, resourcesPath)
-	if len(allErrs) > 0 {
-		return allErrs.ToAggregate()
-	}
 	for _, r := range resources {
-		if r.isARO(hcpOpenShiftClustersNodePoolKind) {
-			return nil
+		if !r.isARO(hcpOpenShiftClustersNodePoolKind) {
+			allErrs = append(allErrs, field.NotSupported(r.path.Child("kind"), r.gvk.GroupKind().String(),
+				[]string{hcpOpenShiftClustersNodePoolKind + "." + aroHCPGroup}))
+			continue
+		}
+		if ns := r.obj.GetNamespace(); ns != "" && ns != m.Namespace {
+			allErrs = append(allErrs, field.Invalid(r.path.Child("metadata", "namespace"), ns,
+				"must be empty or the namespace of the AROMachinePool, "+m.Namespace))
 		}
 	}
-	return field.ErrorList{field.Required(resourcesPath,
-		"at least one "+hcpOpenShiftClustersNodePoolKind+" resource from the "+aroHCPGroup+" group must be specified")}.ToAggregate()
+	return allErrs.ToAggregate()
 }

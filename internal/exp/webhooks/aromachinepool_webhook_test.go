@@ -33,6 +33,9 @@ var (
 	vnetResource     = runtime.RawExtension{Raw: []byte(`{"apiVersion":"network.azure.com/v1api20201101","kind":"VirtualNetwork","metadata":{"name":"vnet"}}`)}
 	// otherGroupNodePool has the right kind but comes from a different API group.
 	otherGroupNodePool = runtime.RawExtension{Raw: []byte(`{"apiVersion":"example.com/v1","kind":"HcpOpenShiftClustersNodePool","metadata":{"name":"np"}}`)}
+	// nodePoolInSameNamespace and nodePoolInOtherNamespace set the namespace explicitly.
+	nodePoolInSameNamespace  = runtime.RawExtension{Raw: []byte(`{"apiVersion":"redhatopenshift.azure.com/v20260901preview","kind":"HcpOpenShiftClustersNodePool","metadata":{"name":"np","namespace":"default"}}`)}
+	nodePoolInOtherNamespace = runtime.RawExtension{Raw: []byte(`{"apiVersion":"redhatopenshift.azure.com/v20260901preview","kind":"HcpOpenShiftClustersNodePool","metadata":{"name":"np","namespace":"other"}}`)}
 )
 
 func newAROMachinePool(resources ...runtime.RawExtension) *infrav1exp.AROMachinePool {
@@ -56,15 +59,18 @@ func TestAROMachinePoolWebhook_ValidateCreate(t *testing.T) {
 		wantErr string
 	}{
 		{name: "node pool", mp: newAROMachinePool(nodePoolResource)},
-		{name: "node pool with a companion resource", mp: newAROMachinePool(vnetResource, nodePoolResource)},
-		{name: "omitted resources", mp: newAROMachinePool(), wantErr: "at least one resource must be specified"},
-		{name: "explicit empty resources", mp: newAROMachinePool([]runtime.RawExtension{}...), wantErr: "at least one resource must be specified"},
-		{name: "wrong kind only", mp: newAROMachinePool(vnetResource), wantErr: "at least one HcpOpenShiftClustersNodePool"},
-		{name: "node pool kind from another group", mp: newAROMachinePool(otherGroupNodePool), wantErr: "at least one HcpOpenShiftClustersNodePool"},
+		{name: "node pool in the namespace of the machine pool", mp: newAROMachinePool(nodePoolInSameNamespace)},
+		{name: "node pool in another namespace", mp: newAROMachinePool(nodePoolInOtherNamespace), wantErr: "spec.resources[0].metadata.namespace"},
+		{name: "node pool with a companion resource", mp: newAROMachinePool(vnetResource, nodePoolResource), wantErr: "exactly one HcpOpenShiftClustersNodePool"},
+		{name: "two node pools", mp: newAROMachinePool(nodePoolResource, nodePoolResource), wantErr: "exactly one HcpOpenShiftClustersNodePool"},
+		{name: "omitted resources", mp: newAROMachinePool(), wantErr: "exactly one HcpOpenShiftClustersNodePool"},
+		{name: "explicit empty resources", mp: newAROMachinePool([]runtime.RawExtension{}...), wantErr: "exactly one HcpOpenShiftClustersNodePool"},
+		{name: "wrong kind only", mp: newAROMachinePool(vnetResource), wantErr: `spec.resources[0].kind: Unsupported value: "VirtualNetwork.network.azure.com"`},
+		{name: "node pool kind from another group", mp: newAROMachinePool(otherGroupNodePool), wantErr: `Unsupported value: "HcpOpenShiftClustersNodePool.example.com"`},
 		{
 			name:    "malformed resource",
-			mp:      newAROMachinePool(nodePoolResource, runtime.RawExtension{Raw: []byte(`{"apiVersion":"g/v1","kind":"K"}`)}),
-			wantErr: "spec.resources[1].metadata",
+			mp:      newAROMachinePool(runtime.RawExtension{Raw: []byte(`{"apiVersion":"g/v1","kind":"K"}`)}),
+			wantErr: "spec.resources[0].metadata",
 		},
 	}
 	for _, tc := range tests {
@@ -89,21 +95,27 @@ func TestAROMachinePoolWebhook_ValidateUpdate(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:  "add a companion resource",
+			name:  "change the node pool",
 			oldMP: newAROMachinePool(nodePoolResource),
-			newMP: newAROMachinePool(nodePoolResource, vnetResource),
+			newMP: newAROMachinePool(nodePoolInSameNamespace),
 		},
 		{
-			name:    "remove the only node pool",
-			oldMP:   newAROMachinePool(nodePoolResource, vnetResource),
+			name:    "add a companion resource",
+			oldMP:   newAROMachinePool(nodePoolResource),
+			newMP:   newAROMachinePool(nodePoolResource, vnetResource),
+			wantErr: "exactly one HcpOpenShiftClustersNodePool",
+		},
+		{
+			name:    "replace the node pool by another kind",
+			oldMP:   newAROMachinePool(nodePoolResource),
 			newMP:   newAROMachinePool(vnetResource),
-			wantErr: "at least one HcpOpenShiftClustersNodePool",
+			wantErr: "Unsupported value",
 		},
 		{
 			name:    "remove all resources",
 			oldMP:   newAROMachinePool(nodePoolResource),
 			newMP:   newAROMachinePool(),
-			wantErr: "at least one resource must be specified",
+			wantErr: "exactly one HcpOpenShiftClustersNodePool",
 		},
 		{
 			name:  "metadata-only change of an object without a node pool",

@@ -19,9 +19,10 @@ when a CAPZ release skips ASO minor versions, review the breaking changes for ea
 ASO resource types in use, including any selected with `ADDITIONAL_ASO_CRDS`.
 **You must still upgrade CAPZ one minor version at a time** and not skip any CAPZ minor versions.
 
-For CAPZ v1.28 with ASO v2.20 to CAPZ v1.29 with ASO v2.22, the direct ASO upgrade is supported for
-CAPZ-managed resource types, provided you first complete the `ManagedCluster` `serverAppSecret` steps in
-[ASO v2.21 and v2.22 upgrade changes](#aso-v221-and-v222-upgrade-changes). The other breaking changes in the
+For CAPZ v1.28 with ASO v2.20 to CAPZ v1.29 with ASO v2.23, the direct ASO upgrade is supported for
+CAPZ-managed resource types, provided you first complete the `ManagedCluster` `serverAppSecret` steps and check
+any CEL export expressions as described in
+[ASO v2.21 to v2.23 upgrade changes](#aso-v221-to-v223-upgrade-changes). The other breaking changes in the
 skipped releases do not affect resource types CAPZ manages: ASO v2.21 removes the retired Redis Enterprise
 resources and changes the type of `Workspace.spec.encryption.kekIdentity.useSystemAssignedIdentity` in
 `synapse`, and ASO v2.22 removes the `dbformariadb` resources. If you use any of these through
@@ -32,7 +33,7 @@ stabilize before upgrading to v1.20.x. Skipping a CAPZ minor version is unsuppor
 changes. This is separate from ASO versioning: a CAPZ release may bundle an ASO version that skips one or more
 ASO minor versions, provided you follow the compatibility checks above.
 
-### ASO v2.21 and v2.22 upgrade changes
+### ASO v2.21 to v2.23 upgrade changes
 
 ASO v2.21 changed `ManagedCluster.spec.aadProfile.serverAppSecret` from a string to a Kubernetes Secret reference.
 ASO does not migrate existing objects. If any `ManagedCluster` still stores the string when the ASO v2.21+ CRD is
@@ -92,9 +93,18 @@ This only affects clusters using the legacy Azure AD integration with `serverApp
 
 ASO v2.22 requires TLS 1.3 by default for the webhook and secure metrics servers. If a client still requires TLS
 1.2, set `TLS_MIN_VERSION=VersionTLS12` as described in
-[Configuration with Environment Variables](#configuration-with-environment-variables). See the
-[ASO v2.21 release notes](https://github.com/Azure/azure-service-operator/releases/tag/v2.21.0) and
-[ASO v2.22 release notes](https://github.com/Azure/azure-service-operator/releases/tag/v2.22.0).
+[Configuration with Environment Variables](#configuration-with-environment-variables).
+
+ASO v2.23 limits the cost of the CEL expressions in `spec.operatorSpec.configMapExpressions` and
+`spec.operatorSpec.secretExpressions` that export values to ConfigMaps and Secrets. Expressions that exceed the
+limits now fail, and the limits are not configurable. CAPZ does not set these expressions itself, but you may
+have added them to ASO resources in `spec.resources` of an `AzureASOManagedCluster`,
+`AzureASOManagedControlPlane` or `AzureASOManagedMachinePool`, or to user-managed ASO resources. Simplify such
+expressions, export less data, or lower the numeric formatting precision before upgrading.
+
+See the [ASO v2.21 release notes](https://github.com/Azure/azure-service-operator/releases/tag/v2.21.0),
+[ASO v2.22 release notes](https://github.com/Azure/azure-service-operator/releases/tag/v2.22.0) and
+[ASO v2.23 release notes](https://github.com/Azure/azure-service-operator/releases/tag/v2.23.0).
 
 ### Pre-upgrade workaround for ASO-managed CRDs
 
