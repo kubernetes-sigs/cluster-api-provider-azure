@@ -39,7 +39,9 @@ import (
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-azure/controllers"
+	cplane "sigs.k8s.io/cluster-api-provider-azure/exp/api/controlplane/v1beta2"
 	infrav1exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta1"
+	infrav2exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta2"
 	"sigs.k8s.io/cluster-api-provider-azure/util/reconciler"
 )
 
@@ -429,4 +431,56 @@ func BootstrapConfigToInfrastructureMapFunc(c client.Client, log logr.Logger) ha
 			},
 		}
 	}
+}
+
+// aroControlPlaneToAROMachinePoolsMapper creates a mapping handler to transform AROControlPlanes into
+// AROMachinePools. The transform requires AROControlPlane to map to the owning Cluster, then from the
+// Cluster, collect the MachinePools belonging to the cluster, then finally projecting the infrastructure reference
+// to the AROMachinePools.
+func aroControlPlaneToAROMachinePoolsMapper(_ context.Context, c client.Client, scheme *runtime.Scheme, log logr.Logger) (handler.MapFunc, error) {
+	gvk, err := apiutil.GVKForObject(new(infrav2exp.AROMachinePool), scheme)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find GVK for AROMachinePool: %w", err)
+	}
+
+	return func(ctx context.Context, o client.Object) []ctrl.Request {
+		ctx, cancel := context.WithTimeout(ctx, reconciler.DefaultMappingTimeout)
+		defer cancel()
+
+		aroControlPlane, ok := o.(*cplane.AROControlPlane)
+		if !ok {
+			log.Error(fmt.Errorf("expected an AROControlPlane, got %T instead", o), "failed to map AROControlPlane")
+			return nil
+		}
+
+		log := log.WithValues("AROControlPlane", aroControlPlane.Name, "Namespace", aroControlPlane.Namespace)
+
+		// Don't handle deleted AROControlPlanes
+		if !aroControlPlane.ObjectMeta.DeletionTimestamp.IsZero() {
+			log.V(4).Info("AROControlPlane has a deletion timestamp, skipping mapping.")
+			return nil
+		}
+
+		clusterName, ok := controllers.GetOwnerClusterName(aroControlPlane.ObjectMeta)
+		if !ok {
+			log.V(4).Info("unable to get the owner cluster")
+			return nil
+		}
+
+		machineList := &clusterv1.MachinePoolList{}
+		// list all of the requested objects within the cluster namespace with the cluster name label
+		if err := c.List(ctx, machineList, client.InNamespace(aroControlPlane.Namespace), client.MatchingLabels{clusterv1.ClusterNameLabel: clusterName}); err != nil {
+			log.Error(err, "failed to list MachinePools")
+			return nil
+		}
+
+		mapFunc := MachinePoolToInfrastructureMapFunc(gvk, log)
+		var results []ctrl.Request
+		for i := range machineList.Items {
+			requests := mapFunc(ctx, &machineList.Items[i])
+			results = append(results, requests...)
+		}
+
+		return results
+	}, nil
 }

@@ -68,11 +68,12 @@ spec:
                   Resources are embedded ASO resources to be managed by this AROMachinePool.
                   This allows you to define the HcpOpenShiftNodePool resource directly using ASO types.
 
-                  It must include at least one HcpOpenShiftClustersNodePool resource from the
-                  redhatopenshift.azure.com group; other companion resources are allowed.
+                  It must contain exactly one HcpOpenShiftClustersNodePool resource from the
+                  redhatopenshift.azure.com group, in the namespace of the AROMachinePool.
                 items:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
+                maxItems: 1
                 minItems: 1
                 type: array
             required:

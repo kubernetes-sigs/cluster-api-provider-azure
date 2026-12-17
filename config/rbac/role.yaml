@@ -195,6 +195,7 @@ rules:
   - infrastructure.cluster.x-k8s.io
   resources:
   - aroclusters
+  - aromachinepools
   - azureasomanagedclusters
   - azureasomanagedcontrolplanes
   - azureasomanagedmachinepools
@@ -219,6 +220,7 @@ rules:
   - infrastructure.cluster.x-k8s.io
   resources:
   - aroclusters/finalizers
+  - aromachinepools/finalizers
   - azureasomanagedclusters/finalizers
   - azureasomanagedcontrolplanes/finalizers
   - azureasomanagedmachinepools/finalizers
@@ -228,6 +230,7 @@ rules:
   - infrastructure.cluster.x-k8s.io
   resources:
   - aroclusters/status
+  - aromachinepools/status
   - azureasomanagedclusters/status
   - azureasomanagedcontrolplanes/status
   - azureasomanagedmachinepools/status
@@ -245,7 +248,6 @@ rules:
 - apiGroups:
   - infrastructure.cluster.x-k8s.io
   resources:
-  - aromachinepools
   - azuremachinetemplates
   verbs:
   - get
@@ -360,6 +362,7 @@ rules:
   resources:
   - hcpopenshiftclusters
   - hcpopenshiftclustersexternalauths
+  - hcpopenshiftclustersnodepools
   verbs:
   - create
   - delete
@@ -373,7 +376,6 @@ rules:
   resources:
   - hcpopenshiftclusters/status
   - hcpopenshiftclustersexternalauths/status
-  - hcpopenshiftclustersnodepools
   - hcpopenshiftclustersnodepools/status
   verbs:
   - get
