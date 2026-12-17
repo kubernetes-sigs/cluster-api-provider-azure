@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -45,8 +46,20 @@ import (
 // Reasons for the conditions of an AROMachinePool.
 const (
 	waitingForControlPlaneReason = "WaitingForControlPlane"
+	invalidControlPlaneReason    = "InvalidControlPlane"
 	nodePoolNotFoundReason       = "NodePoolNotFound"
+	waitingForNodesReason        = "WaitingForNodes"
 	waitingForResourcesReason    = "WaitingForResources"
+)
+
+const (
+	// aroMachinePoolNodesRequeueAfter is how often the workload cluster nodes are observed while they don't match the
+	// node pool yet.
+	aroMachinePoolNodesRequeueAfter = 15 * time.Second
+	// aroMachinePoolResyncInterval is how often the workload cluster nodes of a ready machine pool are observed. Nothing
+	// CAPZ watches changes when ARO autoscaling adds or removes nodes: ASO doesn't report the replica count of an
+	// autoscaled node pool.
+	aroMachinePoolResyncInterval = time.Minute
 )
 
 var (
@@ -56,8 +69,10 @@ var (
 
 // machinePoolService reconciles the ASO resources of an AROMachinePool.
 type machinePoolService interface {
-	// Reconcile applies the resources once the HcpOpenShiftCluster of controlPlane is ready, and observes the node pool.
-	Reconcile(ctx context.Context, controlPlane *cplane.AROControlPlane) error
+	// Reconcile applies the resources once the HcpOpenShiftCluster of controlPlane is ready, and observes the node
+	// pool and its workload cluster nodes. It returns when to observe the nodes again, or zero when a watched object
+	// changes first.
+	Reconcile(ctx context.Context, controlPlane *cplane.AROControlPlane) (time.Duration, error)
 	// Pause stops ASO from reconciling the resources.
 	Pause(ctx context.Context) error
 	// Delete deletes the resources. The controller waits until Status.Resources is empty.
@@ -85,65 +100,84 @@ func newAROMachinePoolService(scope *scope.AROMachinePoolScope, tracker controll
 }
 
 // Reconcile implements machinePoolService.
-func (s *aroMachinePoolService) Reconcile(ctx context.Context, controlPlane *cplane.AROControlPlane) error {
+func (s *aroMachinePoolService) Reconcile(ctx context.Context, controlPlane *cplane.AROControlPlane) (time.Duration, error) {
 	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.aroMachinePoolService.Reconcile")
 	defer done()
 
+	machinePool := s.scope.InfraMachinePool
 	desiredNodePool, err := s.validatedNodePool(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	hcpCluster, err := desiredHcpOpenShiftCluster(ctx, controlPlane)
+	if errors.Is(err, errNoHcpOpenShiftClusterInSpec) {
+		setMachinePoolNotReady(machinePool, invalidControlPlaneReason, err.Error())
+		return 0, reconcile.TerminalError(err)
+	}
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	// The node pool is created once the HcpOpenShiftCluster is ready. An existing node pool keeps being reconciled.
-	if !conditions.IsTrue(controlPlane, cplane.HcpClusterReadyCondition) {
+	if !hcpClusterReady(controlPlane) {
 		exists, err := s.exists(ctx, desiredNodePool)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if !exists {
 			log.V(4).Info("waiting for the HcpOpenShiftCluster to be ready before creating the node pool", "hcpOpenShiftCluster", hcpCluster.GetName())
-			s.setNotReady(waitingForControlPlaneReason, fmt.Sprintf("Waiting for HcpOpenShiftCluster %s to be ready", hcpCluster.GetName()))
-			return nil
+			setMachinePoolNotReady(machinePool, waitingForControlPlaneReason, fmt.Sprintf("Waiting for HcpOpenShiftCluster %s to be ready", hcpCluster.GetName()))
+			return 0, nil
 		}
 	}
 
-	resources, err := mutators.ApplyMutators(ctx, s.scope.InfraMachinePool.Spec.Resources,
+	resources, err := mutators.ApplyMutators(ctx, machinePool.Spec.Resources,
 		mutators.SetHcpOpenShiftNodePoolDefaults(hcpCluster.GetName(), s.scope.MachinePool),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to apply mutators: %w", err)
+		if errors.As(err, &mutators.Incompatible{}) {
+			setMachinePoolNotReady(machinePool, invalidResourcesReason, err.Error())
+		}
+		return 0, fmt.Errorf("failed to apply mutators: %w", err)
 	}
-	if err := s.newResourceReconciler(s.scope.InfraMachinePool, resources).Reconcile(ctx); err != nil {
-		return fmt.Errorf("failed to reconcile ASO resources: %w", err)
+	if err := s.newResourceReconciler(machinePool, resources).Reconcile(ctx); err != nil {
+		return 0, fmt.Errorf("failed to reconcile ASO resources: %w", err)
 	}
 
-	nodePoolReady, err := s.observeNodePool(ctx, desiredNodePool, hcpCluster)
+	// The node pool and the ASO resources are watched, so a change of their readiness triggers a reconcile.
+	nodePool, err := s.observeNodePool(ctx, desiredNodePool)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	if nodePool == nil {
+		// observeNodePool explains why in the NodePoolReady condition.
+		condition := conditions.Get(machinePool, infrav2exp.NodePoolReadyCondition)
+		setMachinePoolNotReady(machinePool, condition.Reason, condition.Message)
+		return 0, nil
+	}
+	if !resourcesReady(machinePool) {
+		setMachinePoolNotReady(machinePool, waitingForResourcesReason, "Waiting for the ASO resources to be ready")
+		return 0, nil
 	}
 
-	switch {
-	case !nodePoolReady:
-		// observeNodePool explains why in the NodePoolReady condition.
-		condition := conditions.Get(s.scope.InfraMachinePool, infrav2exp.NodePoolReadyCondition)
-		s.setNotReady(condition.Reason, condition.Message)
-	case !resourcesReady(s.scope.InfraMachinePool):
-		s.setNotReady(waitingForResourcesReason, "Waiting for the ASO resources to be ready")
-	default:
-		s.scope.InfraMachinePool.Status.Ready = true
-		// Per the CAPI v1beta2 contract, Provisioned stays true once the machine pool was provisioned.
-		s.scope.InfraMachinePool.Status.Initialization = &infrav2exp.AROMachinePoolInitializationStatus{Provisioned: ptr.To(true)}
-		conditions.Set(s.scope.InfraMachinePool, metav1.Condition{
-			Type:   infrav2exp.AROMachinePoolReadyCondition,
-			Status: metav1.ConditionTrue,
-			Reason: scope.ProvisioningStateSucceeded,
-		})
+	// The workload cluster nodes aren't watched, so they're observed again after a while.
+	nodesComplete, err := s.observeNodes(ctx, nodePool, hcpCluster)
+	if err != nil {
+		return 0, err
 	}
-	return nil
+	if !nodesComplete {
+		return aroMachinePoolNodesRequeueAfter, nil
+	}
+
+	machinePool.Status.Ready = true
+	// Per the CAPI v1beta2 contract, Provisioned stays true once the machine pool was provisioned.
+	machinePool.Status.Initialization = &infrav2exp.AROMachinePoolInitializationStatus{Provisioned: ptr.To(true)}
+	conditions.Set(machinePool, metav1.Condition{
+		Type:   infrav2exp.AROMachinePoolReadyCondition,
+		Status: metav1.ConditionTrue,
+		Reason: scope.ProvisioningStateSucceeded,
+	})
+	return aroMachinePoolResyncInterval, nil
 }
 
 // Pause implements machinePoolService.
@@ -151,14 +185,11 @@ func (s *aroMachinePoolService) Pause(ctx context.Context) error {
 	ctx, _, done := tele.StartSpanWithLogger(ctx, "controllers.aroMachinePoolService.Pause")
 	defer done()
 
-	if _, err := s.validatedNodePool(ctx); err != nil {
+	nodePool, err := s.validatedNodePool(ctx)
+	if err != nil {
 		return err
 	}
-	resources, err := mutators.ToUnstructured(ctx, s.scope.InfraMachinePool.Spec.Resources)
-	if err != nil {
-		return fmt.Errorf("failed to convert resources to unstructured: %w", err)
-	}
-	if err := s.newResourceReconciler(s.scope.InfraMachinePool, resources).Pause(ctx); err != nil {
+	if err := s.newResourceReconciler(s.scope.InfraMachinePool, []*unstructured.Unstructured{nodePool}).Pause(ctx); err != nil {
 		return fmt.Errorf("failed to pause ASO resources: %w", err)
 	}
 	return nil
@@ -204,14 +235,14 @@ func (s *aroMachinePoolService) validatedNodePool(ctx context.Context) (*unstruc
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
-		s.setNotReady(invalidResourcesReason, err.Error())
+		setMachinePoolNotReady(machinePool, invalidResourcesReason, err.Error())
 		return nil, reconcile.TerminalError(err)
 	}
 	return resources[0], nil
 }
 
 // desiredHcpOpenShiftCluster returns the HcpOpenShiftCluster in the spec.resources of controlPlane. Its name, not the
-// CAPI Cluster name, is the owner of the node pool.
+// CAPI Cluster name, is the owner of the node pool. Without one, it returns errNoHcpOpenShiftClusterInSpec.
 func desiredHcpOpenShiftCluster(ctx context.Context, controlPlane *cplane.AROControlPlane) (*unstructured.Unstructured, error) {
 	resources, err := mutators.ToUnstructured(ctx, controlPlane.Spec.Resources)
 	if err != nil {
@@ -220,15 +251,25 @@ func desiredHcpOpenShiftCluster(ctx context.Context, controlPlane *cplane.AROCon
 	if hcpCluster := findResource(resources, scope.HcpClusterKindName); hcpCluster != nil {
 		return hcpCluster, nil
 	}
-	return nil, reconcile.TerminalError(errNoHcpOpenShiftClusterInSpec)
+	return nil, errNoHcpOpenShiftClusterInSpec
 }
 
-// setNotReady marks the machine pool not ready, explaining why in the AROMachinePoolReady condition.
-func (s *aroMachinePoolService) setNotReady(reason, message string) {
-	machinePool := s.scope.InfraMachinePool
+// hcpClusterReady reports whether the HcpClusterReady condition of the control plane is true for its current
+// generation. A condition of an earlier generation may describe an HcpOpenShiftCluster that is being updated.
+func hcpClusterReady(controlPlane *cplane.AROControlPlane) bool {
+	condition := conditions.Get(controlPlane, cplane.HcpClusterReadyCondition)
+	return condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration >= controlPlane.Generation
+}
+
+// setMachinePoolNotReady marks the machine pool not ready, explaining why in the AROMachinePoolReady condition.
+// Provisioned is initialized to false but never reset once true.
+func setMachinePoolNotReady(machinePool *infrav2exp.AROMachinePool, reason, message string) {
 	machinePool.Status.Ready = false
 	if machinePool.Status.Initialization == nil {
-		machinePool.Status.Initialization = &infrav2exp.AROMachinePoolInitializationStatus{Provisioned: ptr.To(false)}
+		machinePool.Status.Initialization = &infrav2exp.AROMachinePoolInitializationStatus{}
+	}
+	if machinePool.Status.Initialization.Provisioned == nil {
+		machinePool.Status.Initialization.Provisioned = ptr.To(false)
 	}
 	conditions.Set(machinePool, metav1.Condition{
 		Type:    infrav2exp.AROMachinePoolReadyCondition,
@@ -262,10 +303,10 @@ func resourcesReady(machinePool *infrav2exp.AROMachinePool) bool {
 	return true
 }
 
-// observeNodePool copies the status of the node pool to the machine pool, populates the provider IDs from the
-// workload cluster nodes and sets the NodePoolReady condition. It reports whether the node pool is ready for its
-// current generation. A missing API for its kind is an error, not a missing node pool.
-func (s *aroMachinePoolService) observeNodePool(ctx context.Context, desired, hcpCluster *unstructured.Unstructured) (bool, error) {
+// observeNodePool copies the status of the node pool to the machine pool and sets the NodePoolReady condition. It
+// returns the node pool if it's ready for its current generation, nil otherwise. A missing API for its kind is an
+// error, not a missing node pool.
+func (s *aroMachinePoolService) observeNodePool(ctx context.Context, desired *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	machinePool := s.scope.InfraMachinePool
 	nodePool := &unstructured.Unstructured{}
 	nodePool.SetGroupVersionKind(desired.GroupVersionKind())
@@ -277,10 +318,10 @@ func (s *aroMachinePoolService) observeNodePool(ctx context.Context, desired, hc
 			Reason:  nodePoolNotFoundReason,
 			Message: fmt.Sprintf("HcpOpenShiftClustersNodePool %s does not exist yet", desired.GetName()),
 		})
-		return false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("failed to get HcpOpenShiftClustersNodePool %s: %w", desired.GetName(), err)
+		return nil, fmt.Errorf("failed to get HcpOpenShiftClustersNodePool %s: %w", desired.GetName(), err)
 	}
 
 	if id, _, _ := unstructured.NestedString(nodePool.Object, statusField, "id"); id != "" {
@@ -292,48 +333,40 @@ func (s *aroMachinePoolService) observeNodePool(ctx context.Context, desired, hc
 	if state, _, _ := unstructured.NestedString(nodePool.Object, statusField, "properties", "provisioningState"); state != "" {
 		machinePool.Status.ProvisioningState = state
 	}
-	// With ARO autoscaling, the node pool status has no replica count, so the MachinePool replicas are used until
-	// the nodes are counted below.
-	if replicas, found, _ := unstructured.NestedInt64(nodePool.Object, statusField, "properties", "replicas"); found {
-		machinePool.Status.Replicas = int32(replicas)
-	} else if s.scope.MachinePool.Spec.Replicas != nil {
-		machinePool.Status.Replicas = *s.scope.MachinePool.Spec.Replicas
-	}
-
-	if err := s.observeNodes(ctx, nodePool, hcpCluster); err != nil {
-		return false, err
-	}
 
 	ready, condition := asoReadyCondition(nodePool)
-	if ready {
+	if !ready {
+		reason, message := asoNotReadyCondition(nodePool, condition, "HcpOpenShiftClustersNodePool is not yet ready")
 		conditions.Set(machinePool, metav1.Condition{
-			Type:   infrav2exp.NodePoolReadyCondition,
-			Status: metav1.ConditionTrue,
-			Reason: scope.ProvisioningStateSucceeded,
+			Type:    infrav2exp.NodePoolReadyCondition,
+			Status:  metav1.ConditionFalse,
+			Reason:  reason,
+			Message: message,
 		})
-		return true, nil
+		return nil, nil
 	}
-	reason, message := asoNotReadyCondition(nodePool, condition, "HcpOpenShiftClustersNodePool is not yet ready")
 	conditions.Set(machinePool, metav1.Condition{
-		Type:    infrav2exp.NodePoolReadyCondition,
-		Status:  metav1.ConditionFalse,
-		Reason:  reason,
-		Message: message,
+		Type:   infrav2exp.NodePoolReadyCondition,
+		Status: metav1.ConditionTrue,
+		Reason: scope.ProvisioningStateSucceeded,
 	})
-	return false, nil
+	return nodePool, nil
 }
 
 // observeNodes sets the provider IDs and the replica count of the machine pool from the workload cluster nodes of the
-// node pool. HyperShift labels them with <baseDomainPrefix>-<azureName> of the node pool. The workload cluster isn't
-// reachable before the control plane is ready, so failing to reach it or to list its nodes isn't an error.
-func (s *aroMachinePoolService) observeNodes(ctx context.Context, nodePool, hcpCluster *unstructured.Unstructured) error {
+// ready node pool. HyperShift labels them with <baseDomainPrefix>-<azureName> of the node pool. It reports whether
+// the observation is complete: every node has a provider ID and, unless ARO autoscales the node pool, the node count
+// matches the MachinePool replicas. An incomplete observation is reported in the AROMachinePoolReady condition and
+// changes neither the provider IDs nor the replica counts. With ARO autoscaling, the MachinePool replicas follow the
+// nodes, down to zero.
+func (s *aroMachinePoolService) observeNodes(ctx context.Context, nodePool, hcpCluster *unstructured.Unstructured) (bool, error) {
 	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.aroMachinePoolService.observeNodes")
 	defer done()
 
+	machinePool := s.scope.InfraMachinePool
 	clusterClient, err := s.tracker.GetClient(ctx, util.ObjectKey(s.scope.Cluster))
 	if err != nil {
-		log.V(4).Info("failed to get workload cluster client", "error", err)
-		return nil
+		return false, fmt.Errorf("failed to get the workload cluster client: %w", err)
 	}
 
 	azureName, _, _ := unstructured.NestedString(nodePool.Object, "spec", "azureName")
@@ -342,36 +375,45 @@ func (s *aroMachinePoolService) observeNodes(ctx context.Context, nodePool, hcpC
 	}
 	prefix, err := s.baseDomainPrefix(ctx, hcpCluster)
 	if err != nil {
-		return err
+		return false, err
 	}
 	hypershiftNodePoolName := prefix + "-" + azureName
 
 	nodes := &corev1.NodeList{}
 	if err := clusterClient.List(ctx, nodes, client.MatchingLabels(expectedNodeLabels(hypershiftNodePoolName))); err != nil {
-		log.V(4).Info("failed to list nodes in workload cluster", "error", err)
-		return nil
+		return false, fmt.Errorf("failed to list the nodes of HyperShift NodePool %s: %w", hypershiftNodePoolName, err)
 	}
 	providerIDs := make([]string, 0, len(nodes.Items))
 	for _, node := range nodes.Items {
-		if node.Spec.ProviderID == "" {
-			log.V(4).Info("node does not have a providerID yet", "nodeName", node.Name)
-			continue
+		if node.Spec.ProviderID != "" {
+			providerIDs = append(providerIDs, node.Spec.ProviderID)
 		}
-		providerIDs = append(providerIDs, node.Spec.ProviderID)
 	}
+	if pending := len(nodes.Items) - len(providerIDs); pending > 0 {
+		log.V(4).Info("waiting for the provider IDs of nodes", "hypershiftNodePool", hypershiftNodePoolName, "pending", pending)
+		setMachinePoolNotReady(machinePool, waitingForNodesReason,
+			fmt.Sprintf("%d of %d nodes of HyperShift NodePool %s have no provider ID yet", pending, len(nodes.Items), hypershiftNodePoolName))
+		return false, nil
+	}
+
 	// Prevent a different order from updating the spec.
 	slices.Sort(providerIDs)
-	s.scope.InfraMachinePool.Spec.ProviderIDList = providerIDs
+	machinePool.Spec.ProviderIDList = providerIDs
+	replicas := int32(len(providerIDs))
+	machinePool.Status.Replicas = replicas
+	log.V(4).Info("observed workload cluster nodes", "hypershiftNodePool", hypershiftNodePoolName, "replicas", replicas)
 
-	if currentReplicas := int32(len(providerIDs)); currentReplicas > 0 {
-		s.scope.InfraMachinePool.Status.Replicas = currentReplicas
-		// With ARO autoscaling, the MachinePool replicas follow the nodes, so CAPI doesn't report scaling.
-		if _, autoscaling := s.scope.MachinePool.Annotations[clusterv1.ReplicasManagedByAnnotation]; autoscaling {
-			s.scope.MachinePool.Spec.Replicas = &currentReplicas
-		}
+	if s.scope.MachinePool.Annotations[clusterv1.ReplicasManagedByAnnotation] == infrav2exp.ReplicasManagedByARO {
+		// ARO autoscales the node pool, so the MachinePool replicas follow the nodes.
+		s.scope.MachinePool.Spec.Replicas = ptr.To(replicas)
+		return true, nil
 	}
-	log.V(4).Info("populated providerIDList from workload cluster nodes", "hypershiftNodePool", hypershiftNodePoolName, "providerIDCount", len(providerIDs))
-	return nil
+	if desired := s.scope.MachinePool.Spec.Replicas; desired != nil && *desired != replicas {
+		setMachinePoolNotReady(machinePool, waitingForNodesReason,
+			fmt.Sprintf("HyperShift NodePool %s has %d of %d nodes", hypershiftNodePoolName, replicas, *desired))
+		return false, nil
+	}
+	return true, nil
 }
 
 // baseDomainPrefix returns the baseDomainPrefix of the HcpOpenShiftCluster, which may differ from its Azure name when
@@ -397,7 +439,8 @@ func (s *aroMachinePoolService) baseDomainPrefix(ctx context.Context, desired *u
 }
 
 // expectedNodeLabels returns the labels used to match workload cluster nodes to an ARO-HCP node pool. The
-// nodePoolName is the HyperShift NodePool name, <baseDomainPrefix>-<azureName>.
+// nodePoolName is the HyperShift NodePool name, <baseDomainPrefix>-<azureName>, which HyperShift truncates to the
+// maximum length of a label value.
 func expectedNodeLabels(nodePoolName string) map[string]string {
 	if len(nodePoolName) > validation.LabelValueMaxLength {
 		nodePoolName = nodePoolName[:validation.LabelValueMaxLength]

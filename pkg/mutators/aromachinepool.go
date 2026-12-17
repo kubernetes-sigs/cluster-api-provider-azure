@@ -19,6 +19,8 @@ package mutators
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 
 	asoredhatopenshiftv2026 "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview"
 	"github.com/go-logr/logr"
@@ -41,7 +43,7 @@ var (
 // configured. It also manages the autoscaling annotation on the MachinePool.
 func SetHcpOpenShiftNodePoolDefaults(hcpClusterName string, machinePool *clusterv1.MachinePool) ResourcesMutator {
 	return func(ctx context.Context, us []*unstructured.Unstructured) error {
-		ctx, log, done := tele.StartSpanWithLogger(ctx, "mutators.SetHcpOpenShiftNodePoolDefaults")
+		_, log, done := tele.StartSpanWithLogger(ctx, "mutators.SetHcpOpenShiftNodePoolDefaults")
 		defer done()
 
 		// Find the HcpOpenShiftClustersNodePool
@@ -59,16 +61,16 @@ func SetHcpOpenShiftNodePoolDefaults(hcpClusterName string, machinePool *cluster
 			return reconcile.TerminalError(ErrNoHcpOpenShiftClustersNodePoolDefined)
 		}
 
+		// Validate the owner before changing the MachinePool: the controller persists the MachinePool even when the
+		// node pool is rejected.
+		if err := setNodePoolOwner(nodePool, hcpClusterName, nodePoolPath, log); err != nil {
+			return err
+		}
 		// Reconcile autoscaling annotation on the MachinePool based on HcpOpenShiftClustersNodePool's autoscaling setting
 		if err := reconcileAROAutoscaling(nodePool, machinePool); err != nil {
 			return err
 		}
-		if err := reconcileAROReplicas(nodePool, machinePool, nodePoolPath, log); err != nil {
-			return err
-		}
-
-		// Set owner reference to the HcpOpenShiftCluster
-		return setNodePoolOwner(ctx, nodePool, hcpClusterName, nodePoolPath, log)
+		return reconcileAROReplicas(nodePool, machinePool, nodePoolPath, log)
 	}
 }
 
@@ -103,34 +105,48 @@ func reconcileAROReplicas(nodePool *unstructured.Unstructured, machinePool *clus
 	return unstructured.SetNestedField(nodePool.UnstructuredContent(), replicas, "spec", "properties", "replicas")
 }
 
-func setNodePoolOwner(_ context.Context, nodePool *unstructured.Unstructured, hcpClusterName, nodePoolPath string, log logr.Logger) error {
-	// Check if owner is already set
+// setNodePoolOwner sets spec.owner of the node pool to {name: hcpClusterName}. The user may omit the owner or set
+// exactly that name: an owner with another name, an armId or any other field is incompatible, as CAPZ references the
+// HcpOpenShiftCluster of the AROControlPlane by name.
+func setNodePoolOwner(nodePool *unstructured.Unstructured, hcpClusterName, nodePoolPath string, log logr.Logger) error {
 	ownerMap, hasOwner, err := unstructured.NestedMap(nodePool.UnstructuredContent(), "spec", "owner")
 	if err != nil {
 		return err
 	}
 
-	// Validate owner name if already set
 	if hasOwner {
-		ownerName, _, _ := unstructured.NestedString(ownerMap, "name")
-		if ownerName != "" && ownerName != hcpClusterName {
+		for _, field := range slices.Sorted(maps.Keys(ownerMap)) {
+			if field == "name" {
+				continue
+			}
 			return Incompatible{
 				mutation: mutation{
-					location: nodePoolPath + ".spec.owner.name",
-					val:      hcpClusterName,
-					reason:   "because HcpOpenShiftClustersNodePool must reference the HcpOpenShiftCluster",
+					location: nodePoolPath + ".spec.owner." + field,
+					val:      nil,
+					reason:   fmt.Sprintf("because CAPZ references the owning HcpOpenShiftCluster %s by spec.owner.name only", hcpClusterName),
 				},
-				userVal: ownerName,
+				userVal: ownerMap[field],
 			}
+		}
+		if ownerName, ok := ownerMap["name"]; ok && ownerName != "" {
+			if ownerName != hcpClusterName {
+				return Incompatible{
+					mutation: mutation{
+						location: nodePoolPath + ".spec.owner.name",
+						val:      hcpClusterName,
+						reason:   "because HcpOpenShiftClustersNodePool must reference the HcpOpenShiftCluster",
+					},
+					userVal: ownerName,
+				}
+			}
+			// The owner is already set correctly.
+			return nil
 		}
 	}
 
-	// Always set/override the owner reference to ensure it only contains 'name'
-	// This removes any user-provided 'group' or 'kind' fields which are not valid
 	owner := map[string]interface{}{
 		"name": hcpClusterName,
 	}
-
 	setOwner := mutation{
 		location: nodePoolPath + ".spec.owner",
 		val:      owner,

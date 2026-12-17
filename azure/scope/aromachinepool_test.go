@@ -50,9 +50,8 @@ func TestNewAROMachinePoolScope(t *testing.T) {
 			wantErr: "nil AROMachinePool",
 		},
 		{
-			name:    "nil MachinePool",
-			params:  AROMachinePoolScopeParams{Client: fake.NewClientBuilder().Build(), AROMachinePool: aroMachinePool},
-			wantErr: "nil MachinePool",
+			name:   "nil MachinePool",
+			params: AROMachinePoolScopeParams{Client: fake.NewClientBuilder().Build(), AROMachinePool: aroMachinePool},
 		},
 	}
 	for _, tc := range tests {
@@ -65,7 +64,11 @@ func TestNewAROMachinePoolScope(t *testing.T) {
 			}
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(s.InfraMachinePool).To(Equal(aroMachinePool))
-			g.Expect(s.MachinePool).To(Equal(machinePool))
+			g.Expect(s.MachinePool).To(Equal(tc.params.MachinePool))
+			// Without a MachinePool, there is nothing to patch.
+			if tc.params.MachinePool == nil {
+				g.Expect(s.PatchCAPIMachinePoolObject(t.Context())).To(Succeed())
+			}
 		})
 	}
 }

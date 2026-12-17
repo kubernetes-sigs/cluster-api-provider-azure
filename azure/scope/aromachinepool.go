@@ -45,22 +45,23 @@ type AROMachinePoolScopeParams struct {
 }
 
 // NewAROMachinePoolScope creates a new Scope from the supplied parameters. It holds the only patch helpers of the
-// AROMachinePool and its CAPI MachinePool for one reconcile.
+// AROMachinePool and its CAPI MachinePool for one reconcile. The MachinePool and the Cluster are nil when they no
+// longer exist or aren't referenced yet: deleting and pausing don't need them.
 func NewAROMachinePoolScope(params AROMachinePoolScopeParams) (*AROMachinePoolScope, error) {
 	if params.AROMachinePool == nil {
 		return nil, errors.New("failed to generate new scope from nil AROMachinePool")
-	}
-	if params.MachinePool == nil {
-		return nil, errors.New("failed to generate new scope from nil MachinePool")
 	}
 
 	patchHelper, err := patch.NewHelper(params.AROMachinePool, params.Client)
 	if err != nil {
 		return nil, fmt.Errorf("failed to init AROMachinePool patch helper: %w", err)
 	}
-	machinePoolPatchHelper, err := patch.NewHelper(params.MachinePool, params.Client)
-	if err != nil {
-		return nil, fmt.Errorf("failed to init MachinePool patch helper: %w", err)
+	var machinePoolPatchHelper *patch.Helper
+	if params.MachinePool != nil {
+		machinePoolPatchHelper, err = patch.NewHelper(params.MachinePool, params.Client)
+		if err != nil {
+			return nil, fmt.Errorf("failed to init MachinePool patch helper: %w", err)
+		}
 	}
 	return &AROMachinePoolScope{
 		Client:                 params.Client,
@@ -74,8 +75,10 @@ func NewAROMachinePoolScope(params AROMachinePoolScopeParams) (*AROMachinePoolSc
 
 // AROMachinePoolScope defines the basic context for an actuator to operate upon.
 type AROMachinePoolScope struct {
-	Client           client.Client
-	Cluster          *clusterv1.Cluster
+	Client client.Client
+	// Cluster is the owner Cluster of MachinePool, or nil.
+	Cluster *clusterv1.Cluster
+	// MachinePool is the owner MachinePool of InfraMachinePool, or nil.
 	MachinePool      *clusterv1.MachinePool
 	InfraMachinePool *infrav2exp.AROMachinePool
 
@@ -97,10 +100,14 @@ func (s *AROMachinePoolScope) PatchObject(ctx context.Context) error {
 		}})
 }
 
-// PatchCAPIMachinePoolObject persists the CAPI MachinePool replicas and annotations CAPZ manages.
+// PatchCAPIMachinePoolObject persists the CAPI MachinePool replicas and annotations CAPZ manages, if there is a
+// MachinePool.
 func (s *AROMachinePoolScope) PatchCAPIMachinePoolObject(ctx context.Context) error {
 	ctx, _, done := tele.StartSpanWithLogger(ctx, "scope.AROMachinePoolScope.PatchCAPIMachinePoolObject")
 	defer done()
 
+	if s.MachinePool == nil {
+		return nil
+	}
 	return s.machinePoolPatchHelper.Patch(ctx, s.MachinePool)
 }

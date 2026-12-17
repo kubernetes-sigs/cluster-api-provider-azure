@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	. "github.com/onsi/gomega"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -33,6 +34,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -61,6 +63,7 @@ func (c *FakeClusterTracker) GetClient(ctx context.Context, name types.Namespace
 // like the real service does.
 type fakeMachinePoolService struct {
 	reconcileErr, pauseErr, deleteErr error
+	requeueAfter                      time.Duration
 
 	onReconcile func(*infrav2exp.AROMachinePool)
 	onDelete    func(*infrav2exp.AROMachinePool)
@@ -70,13 +73,13 @@ type fakeMachinePoolService struct {
 	reconciled, paused, deleted int
 }
 
-func (f *fakeMachinePoolService) Reconcile(_ context.Context, controlPlane *cplane.AROControlPlane) error {
+func (f *fakeMachinePoolService) Reconcile(_ context.Context, controlPlane *cplane.AROControlPlane) (time.Duration, error) {
 	f.reconciled++
 	f.reconciledControlPlane = controlPlane
 	if f.onReconcile != nil {
 		f.onReconcile(f.machinePool)
 	}
-	return f.reconcileErr
+	return f.requeueAfter, f.reconcileErr
 }
 
 func (f *fakeMachinePoolService) Pause(context.Context) error {
@@ -102,8 +105,20 @@ type mpControllerFixture struct {
 	clusterDeleting bool
 	// paused pauses the Cluster.
 	paused bool
+	// poolPaused sets the paused annotation on the AROMachinePool.
+	poolPaused bool
+	// ready marks the AROMachinePool ready and provisioned.
+	ready bool
 	// noOwnerMachinePool leaves the AROMachinePool without an owner MachinePool.
 	noOwnerMachinePool bool
+	// noMachinePool omits the owner MachinePool the AROMachinePool references.
+	noMachinePool bool
+	// noOwnerCluster leaves the MachinePool without an owner Cluster.
+	noOwnerCluster bool
+	// noCluster omits the owner Cluster the MachinePool references.
+	noCluster bool
+	// noControlPlaneRef leaves the Cluster controlPlaneRef unset.
+	noControlPlaneRef bool
 	// noControlPlane omits the AROControlPlane.
 	noControlPlane bool
 	// controlPlaneKind overrides the kind of the Cluster controlPlaneRef.
@@ -132,6 +147,9 @@ func newMPControllerTest(t *testing.T, f mpControllerFixture) (client.Client, *A
 			ControlPlaneRef: clusterv1.ContractVersionedObjectReference{APIGroup: cplane.GroupVersion.Group, Kind: cpKind, Name: testControlPlaneName},
 		},
 	}
+	if f.noControlPlaneRef {
+		cluster.Spec.ControlPlaneRef = clusterv1.ContractVersionedObjectReference{}
+	}
 	if f.clusterDeleting {
 		cluster.Finalizers = []string{"test"}
 		cluster.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
@@ -143,6 +161,9 @@ func newMPControllerTest(t *testing.T, f mpControllerFixture) (client.Client, *A
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: clusterv1.GroupVersion.String(), Kind: "Cluster", Name: testClusterName, UID: "cluster-uid"}},
 		},
 		Spec: clusterv1.MachinePoolSpec{ClusterName: testClusterName},
+	}
+	if f.noOwnerCluster {
+		machinePool.OwnerReferences = nil
 	}
 	aroMachinePool := &infrav2exp.AROMachinePool{
 		ObjectMeta: metav1.ObjectMeta{Name: testMachinePoolName, Namespace: testNamespace},
@@ -161,7 +182,24 @@ func newMPControllerTest(t *testing.T, f mpControllerFixture) (client.Client, *A
 	if f.deleting {
 		aroMachinePool.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
 	}
-	objects := []client.Object{cluster, machinePool, aroMachinePool}
+	if f.poolPaused {
+		if aroMachinePool.Annotations == nil {
+			aroMachinePool.Annotations = map[string]string{}
+		}
+		aroMachinePool.Annotations[clusterv1.PausedAnnotation] = ""
+	}
+	if f.ready {
+		aroMachinePool.Status.Ready = true
+		aroMachinePool.Status.Initialization = &infrav2exp.AROMachinePoolInitializationStatus{Provisioned: ptr.To(true)}
+		conditions.Set(aroMachinePool, metav1.Condition{Type: infrav2exp.AROMachinePoolReadyCondition, Status: metav1.ConditionTrue, Reason: "Test"})
+	}
+	objects := []client.Object{aroMachinePool}
+	if !f.noCluster {
+		objects = append(objects, cluster)
+	}
+	if !f.noMachinePool {
+		objects = append(objects, machinePool)
+	}
 	if !f.noControlPlane {
 		objects = append(objects, &cplane.AROControlPlane{ObjectMeta: metav1.ObjectMeta{Name: testControlPlaneName, Namespace: testNamespace}})
 	}
@@ -190,6 +228,16 @@ func getMP(t *testing.T, c client.Client) *infrav2exp.AROMachinePool {
 	return mp
 }
 
+// expectNotReady asserts the persisted AROMachinePool isn't ready, with the reason in AROMachinePoolReady.
+func expectNotReady(t *testing.T, g *WithT, c client.Client, reason string) *infrav2exp.AROMachinePool {
+	t.Helper()
+	mp := getMP(t, c)
+	g.Expect(mp.Status.Ready).To(BeFalse())
+	g.Expect(conditions.IsFalse(mp, infrav2exp.AROMachinePoolReadyCondition)).To(BeTrue())
+	g.Expect(conditions.GetReason(mp, infrav2exp.AROMachinePoolReadyCondition)).To(Equal(reason))
+	return mp
+}
+
 func TestAROMachinePoolReconciler_Reconcile(t *testing.T) {
 	t.Run("missing AROMachinePool", func(t *testing.T) {
 		g := NewWithT(t)
@@ -200,15 +248,23 @@ func TestAROMachinePoolReconciler_Reconcile(t *testing.T) {
 		g.Expect(svc.reconciled).To(BeZero())
 	})
 
-	t.Run("waits for the owner MachinePool", func(t *testing.T) {
-		g := NewWithT(t)
-		c, r, svc := newMPControllerTest(t, mpControllerFixture{noOwnerMachinePool: true})
-		result, err := reconcileMP(t, r)
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(result).To(Equal(ctrl.Result{}))
-		g.Expect(svc.reconciled).To(BeZero())
-		g.Expect(getMP(t, c).Finalizers).To(BeEmpty())
-	})
+	for name, f := range map[string]mpControllerFixture{
+		"waits for the owner MachinePool":           {noOwnerMachinePool: true},
+		"waits for the owner Cluster":               {noOwnerCluster: true},
+		"waits for a deleted owner MachinePool":     {noMachinePool: true},
+		"waits for a deleted owner Cluster":         {noCluster: true},
+		"waits for a deleted owner without pausing": {noCluster: true, paused: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			c, r, svc := newMPControllerTest(t, f)
+			result, err := reconcileMP(t, r)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result).To(Equal(ctrl.Result{}))
+			g.Expect(svc.reconciled + svc.paused).To(BeZero())
+			g.Expect(getMP(t, c).Finalizers).To(BeEmpty(), "the finalizer must not be added before the owners exist")
+		})
+	}
 
 	t.Run("persists the finalizer and the block-move annotation first", func(t *testing.T) {
 		g := NewWithT(t)
@@ -225,13 +281,14 @@ func TestAROMachinePoolReconciler_Reconcile(t *testing.T) {
 	t.Run("reconciles the service with the AROControlPlane", func(t *testing.T) {
 		g := NewWithT(t)
 		c, r, svc := newMPControllerTest(t, mpControllerFixture{initialized: true})
+		svc.requeueAfter = aroMachinePoolResyncInterval
 		svc.onReconcile = func(mp *infrav2exp.AROMachinePool) {
 			mp.Status.Ready = true
 			conditions.Set(mp, metav1.Condition{Type: infrav2exp.AROMachinePoolReadyCondition, Status: metav1.ConditionTrue, Reason: "Test"})
 		}
 		result, err := reconcileMP(t, r)
 		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(result).To(Equal(ctrl.Result{}))
+		g.Expect(result).To(Equal(ctrl.Result{RequeueAfter: aroMachinePoolResyncInterval}), "the service decides when to observe the nodes again")
 		g.Expect(svc.reconciled).To(Equal(1))
 		g.Expect(svc.reconciledControlPlane.Name).To(Equal(testControlPlaneName))
 		mp := getMP(t, c)
@@ -239,22 +296,30 @@ func TestAROMachinePoolReconciler_Reconcile(t *testing.T) {
 		g.Expect(conditions.IsTrue(mp, infrav2exp.AROMachinePoolReadyCondition)).To(BeTrue())
 	})
 
-	t.Run("waits for the AROControlPlane", func(t *testing.T) {
-		g := NewWithT(t)
-		_, r, svc := newMPControllerTest(t, mpControllerFixture{initialized: true, noControlPlane: true})
-		result, err := reconcileMP(t, r)
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(result).To(Equal(ctrl.Result{}))
-		g.Expect(svc.reconciled).To(BeZero())
-	})
+	for name, f := range map[string]mpControllerFixture{
+		"waits for the controlPlaneRef": {initialized: true, ready: true, noControlPlaneRef: true},
+		"waits for the AROControlPlane": {initialized: true, ready: true, noControlPlane: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			c, r, svc := newMPControllerTest(t, f)
+			result, err := reconcileMP(t, r)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(result).To(Equal(ctrl.Result{}))
+			g.Expect(svc.reconciled).To(BeZero())
+			mp := expectNotReady(t, g, c, waitingForControlPlaneReason)
+			g.Expect(mp.Status.Initialization.Provisioned).To(Equal(ptr.To(true)), "Provisioned is never reset")
+		})
+	}
 
 	t.Run("rejects a control plane other than AROControlPlane", func(t *testing.T) {
 		g := NewWithT(t)
-		_, r, svc := newMPControllerTest(t, mpControllerFixture{initialized: true, controlPlaneKind: "KubeadmControlPlane"})
+		c, r, svc := newMPControllerTest(t, mpControllerFixture{initialized: true, ready: true, controlPlaneKind: "KubeadmControlPlane"})
 		_, err := reconcileMP(t, r)
 		g.Expect(errors.Is(err, reconcile.TerminalError(nil))).To(BeTrue(), "expected a terminal error, got %v", err)
 		g.Expect(err).To(MatchError(errMachinePoolWithoutAROControlPlane))
 		g.Expect(svc.reconciled).To(BeZero())
+		expectNotReady(t, g, c, invalidControlPlaneReason)
 	})
 
 	t.Run("persists the status when the service fails", func(t *testing.T) {
@@ -272,8 +337,10 @@ func TestAROMachinePoolReconciler_Reconcile(t *testing.T) {
 
 func TestAROMachinePoolReconciler_ReconcilePause(t *testing.T) {
 	for name, f := range map[string]mpControllerFixture{
-		"paused":                       {initialized: true, paused: true},
-		"paused without control plane": {initialized: true, paused: true, noControlPlane: true},
+		"paused":                         {initialized: true, paused: true},
+		"paused without control plane":   {initialized: true, paused: true, noControlPlane: true},
+		"pool paused, cluster unpaused":  {initialized: true, ready: true, poolPaused: true},
+		"pool paused without the owners": {initialized: true, ready: true, poolPaused: true, noMachinePool: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -282,7 +349,9 @@ func TestAROMachinePoolReconciler_ReconcilePause(t *testing.T) {
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(svc.paused).To(Equal(1))
 			g.Expect(svc.reconciled).To(BeZero())
-			g.Expect(getMP(t, c).Annotations).NotTo(HaveKey(clusterctlv1.BlockMoveAnnotation))
+			mp := getMP(t, c)
+			g.Expect(mp.Annotations).NotTo(HaveKey(clusterctlv1.BlockMoveAnnotation))
+			g.Expect(mp.Status.Ready).To(Equal(f.ready), "pausing doesn't change the readiness")
 		})
 	}
 
@@ -297,9 +366,14 @@ func TestAROMachinePoolReconciler_ReconcilePause(t *testing.T) {
 }
 
 func TestAROMachinePoolReconciler_ReconcileDelete(t *testing.T) {
+	pending := []infrav1.ResourceStatus{{Ready: false}}
 	for name, f := range map[string]mpControllerFixture{
-		"waits for the resources":                           {deleting: true, resourceStatuses: []infrav1.ResourceStatus{{Ready: false}}},
-		"waits for the resources without the control plane": {deleting: true, noControlPlane: true, resourceStatuses: []infrav1.ResourceStatus{{Ready: false}}},
+		"waits for the resources":                           {deleting: true, resourceStatuses: pending},
+		"waits for the resources without the control plane": {deleting: true, noControlPlane: true, resourceStatuses: pending},
+		"deletes the node pool when the cluster is deleted": {deleting: true, clusterDeleting: true, resourceStatuses: pending},
+		"deletes without the owner MachinePool":             {deleting: true, noMachinePool: true, resourceStatuses: pending},
+		"deletes without the owner Cluster":                 {deleting: true, noCluster: true, resourceStatuses: pending},
+		"deletes without owner references":                  {deleting: true, noOwnerMachinePool: true, resourceStatuses: pending},
 	} {
 		t.Run(name, func(t *testing.T) {
 			g := NewWithT(t)
@@ -321,16 +395,6 @@ func TestAROMachinePoolReconciler_ReconcileDelete(t *testing.T) {
 		})
 	}
 
-	t.Run("leaves the node pool to the cluster deletion", func(t *testing.T) {
-		g := NewWithT(t)
-		c, r, svc := newMPControllerTest(t, mpControllerFixture{deleting: true, clusterDeleting: true, resourceStatuses: []infrav1.ResourceStatus{{Ready: true}}})
-		_, err := reconcileMP(t, r)
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(svc.deleted).To(BeZero())
-		err = c.Get(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: testMachinePoolName}, &infrav2exp.AROMachinePool{})
-		g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
-	})
-
 	t.Run("keeps the finalizer when deleting fails", func(t *testing.T) {
 		g := NewWithT(t)
 		c, r, svc := newMPControllerTest(t, mpControllerFixture{deleting: true})
@@ -339,6 +403,30 @@ func TestAROMachinePoolReconciler_ReconcileDelete(t *testing.T) {
 		g.Expect(err).To(MatchError(ContainSubstring("delete error")))
 		g.Expect(getMP(t, c).Finalizers).To(ContainElement(infrav2exp.AROMachinePoolFinalizer))
 	})
+}
+
+func TestClusterControlPlaneRefChanged(t *testing.T) {
+	cluster := func(ref clusterv1.ContractVersionedObjectReference, paused bool) *clusterv1.Cluster {
+		return &clusterv1.Cluster{Spec: clusterv1.ClusterSpec{ControlPlaneRef: ref, Paused: ptr.To(paused)}}
+	}
+	ref := clusterv1.ContractVersionedObjectReference{APIGroup: cplane.GroupVersion.Group, Kind: cplane.AROControlPlaneKind, Name: testControlPlaneName}
+	tests := []struct {
+		name     string
+		old, new *clusterv1.Cluster
+		want     bool
+	}{
+		{name: "controlPlaneRef set", old: cluster(clusterv1.ContractVersionedObjectReference{}, false), new: cluster(ref, false), want: true},
+		{name: "controlPlaneRef changed", old: cluster(ref, false), new: cluster(clusterv1.ContractVersionedObjectReference{APIGroup: ref.APIGroup, Kind: ref.Kind, Name: "other"}, false), want: true},
+		{name: "other change", old: cluster(ref, false), new: cluster(ref, true)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			g.Expect(clusterControlPlaneRefChanged().Update(event.UpdateEvent{ObjectOld: tc.old, ObjectNew: tc.new})).To(Equal(tc.want))
+		})
+	}
+	g := NewWithT(t)
+	g.Expect(clusterControlPlaneRefChanged().Create(event.CreateEvent{Object: cluster(ref, false)})).To(BeFalse())
 }
 
 func TestAROControlPlaneToAROMachinePoolsMapper(t *testing.T) {
@@ -365,7 +453,7 @@ func TestAROControlPlaneToAROMachinePoolsMapper(t *testing.T) {
 		machinePool("other-kind", testClusterName, "AzureMachinePool"),
 		machinePool("other-cluster", "other", infrav2exp.AROMachinePoolKind),
 	).Build()
-	mapper, err := AROControlPlaneToAROMachinePoolsMapper(t.Context(), c, scheme, log.Log)
+	mapper, err := aroControlPlaneToAROMachinePoolsMapper(t.Context(), c, scheme, log.Log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,39 +485,6 @@ func TestAROControlPlaneToAROMachinePoolsMapper(t *testing.T) {
 		{name: "no owner cluster", obj: controlPlane(false, false)},
 		{name: "deleted control plane", obj: controlPlane(true, true)},
 		{name: "not an AROControlPlane", obj: &clusterv1.Cluster{}},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			g := NewWithT(t)
-			g.Expect(mapper(t.Context(), tc.obj)).To(ConsistOf(tc.want))
-		})
-	}
-}
-
-func TestAROMachinePoolToInfrastructureMapFunc(t *testing.T) {
-	mapper := AROMachinePoolToInfrastructureMapFunc(infrav2exp.GroupVersion.WithKind(infrav2exp.AROMachinePoolKind), log.Log)
-	machinePool := func(group, kind string) *clusterv1.MachinePool {
-		return &clusterv1.MachinePool{
-			ObjectMeta: metav1.ObjectMeta{Name: "mp", Namespace: testNamespace},
-			Spec: clusterv1.MachinePoolSpec{Template: clusterv1.MachineTemplateSpec{Spec: clusterv1.MachineSpec{
-				InfrastructureRef: clusterv1.ContractVersionedObjectReference{APIGroup: group, Kind: kind, Name: "infra"},
-			}}},
-		}
-	}
-
-	tests := []struct {
-		name string
-		obj  client.Object
-		want []reconcile.Request
-	}{
-		{
-			name: "AROMachinePool reference",
-			obj:  machinePool(infrav2exp.GroupVersion.Group, infrav2exp.AROMachinePoolKind),
-			want: []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: testNamespace, Name: "infra"}}},
-		},
-		{name: "other kind", obj: machinePool(infrav2exp.GroupVersion.Group, "AzureMachinePool")},
-		{name: "other group", obj: machinePool("example.com", infrav2exp.AROMachinePoolKind)},
-		{name: "not a MachinePool", obj: &clusterv1.Cluster{}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
