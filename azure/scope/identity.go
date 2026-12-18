@@ -19,6 +19,7 @@ package scope
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -263,6 +264,14 @@ func (p *AzureCredentialsProvider) GetTokenCredential(ctx context.Context, resou
 		cred, authErr = p.cache.GetOrStoreManagedIdentity(&options)
 
 	case infrav1.UserAssignedIdentityCredential:
+		// spec.userAssignedIdentityCredentialsPath comes from the
+		// AzureClusterIdentity, so it is only honored inside operator-allowed
+		// directories. Check before the cache so a credential cached for an
+		// allowed path is never returned for a path that is not allowed; the
+		// cache reads the file itself through the same allowlist.
+		if err := azure.ValidateIdentityCredentialsPath(p.Identity.Spec.UserAssignedIdentityCredentialsPath); err != nil {
+			return nil, errors.Wrap(err, "failed to read managed identity credentials file")
+		}
 		cloudType, err := parseCloudType(p.Identity.Spec.UserAssignedIdentityCredentialsCloudType)
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to parse cloud type")
@@ -271,9 +280,8 @@ func (p *AzureCredentialsProvider) GetTokenCredential(ctx context.Context, resou
 			TracingProvider: tracingProvider,
 			Cloud:           cloudType,
 		}
-		// Using context.Background() here as something is cancelling the context prematurely in the ctx passed into the
-		// function. This authentication method is long lived and has built in capabilities to rotate the certificates
-		// when they change.
+		// The cached credential outlives this reconcile, so it does not get ctx.
+		// It reloads the file itself when it is rotated and starts no goroutine.
 		cred, authErr = p.cache.GetOrStoreUserAssignedManagedIdentityCredentials(context.Background(), p.Identity.Spec.UserAssignedIdentityCredentialsPath, clientOptions, &log)
 
 	default:
@@ -281,10 +289,23 @@ func (p *AzureCredentialsProvider) GetTokenCredential(ctx context.Context, resou
 	}
 
 	if authErr != nil {
-		return nil, errors.Errorf("failed to create credential: %v", authErr)
+		// Wrap, so callers can match errors such as
+		// azure.ErrCredentialsPathNotAllowed from the credential cache.
+		return nil, errors.Wrap(authErr, "failed to create credential")
 	}
 
 	return cred, nil
+}
+
+// credentialsSource returns the cleaned managed identity credentials file path
+// for a UserAssignedIdentityCredential identity, which decides the identity it
+// authenticates as, and "" for every other type. Clients cached by
+// AzureClients.HashKey must not be shared between two such files.
+func (p *AzureCredentialsProvider) credentialsSource() string {
+	if p.Identity.Spec.Type != infrav1.UserAssignedIdentityCredential || p.Identity.Spec.UserAssignedIdentityCredentialsPath == "" {
+		return ""
+	}
+	return filepath.Clean(p.Identity.Spec.UserAssignedIdentityCredentialsPath)
 }
 
 // GetClientID returns the Client ID associated with the AzureCredentialsProvider's Identity.
