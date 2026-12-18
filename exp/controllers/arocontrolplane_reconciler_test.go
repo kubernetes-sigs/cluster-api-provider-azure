@@ -803,8 +803,22 @@ func TestAROControlPlaneService_Delete(t *testing.T) {
 	g := NewWithT(t)
 	aroScope, _ := newTestAROControlPlaneScope(t)
 
-	g.Expect(newTestAROControlPlaneService(aroScope, &mockResourceReconciler{}).Delete(t.Context())).To(Succeed())
+	mock := &mockResourceReconciler{}
+	g.Expect(newTestAROControlPlaneService(aroScope, mock).Delete(t.Context())).To(Succeed())
+	g.Expect(mock.deleted).To(Equal(1))
+	// The desired resources let the resource reconciler keep a skip reconcile policy the user set.
+	g.Expect(mock.resources).To(HaveLen(len(aroScope.ControlPlane.Spec.Resources)))
+	g.Expect(mock.resources[0].GetKind()).To(Equal(scope.HcpClusterKindName))
+
 	g.Expect(newTestAROControlPlaneService(aroScope, &mockResourceReconciler{deleteErr: errors.New("delete error")}).Delete(t.Context())).To(HaveOccurred())
+
+	// A spec that can't be parsed doesn't block deletion: the resources are deleted without a desired spec, which
+	// keeps every skip reconcile policy.
+	aroScope.ControlPlane.Spec.Resources = []runtime.RawExtension{{Raw: []byte("not json")}}
+	mock = &mockResourceReconciler{}
+	g.Expect(newTestAROControlPlaneService(aroScope, mock).Delete(t.Context())).To(Succeed())
+	g.Expect(mock.deleted).To(Equal(1))
+	g.Expect(mock.resources).To(BeNil())
 }
 
 // mockResourceReconciler is a mock implementation of resourceReconciler for testing. It records the resources it

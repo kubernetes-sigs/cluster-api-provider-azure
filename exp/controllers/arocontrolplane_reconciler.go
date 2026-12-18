@@ -128,8 +128,9 @@ func (s *aroControlPlaneService) delete(ctx context.Context) error {
 	defer done()
 
 	// The resource reconciler discovers the owned resources through the recorded kinds, so it runs even when
-	// spec.resources is empty.
-	if err := s.newResourceReconciler(s.scope.ControlPlane, nil).Delete(ctx); err != nil {
+	// spec.resources is empty. It gets the desired resources only to keep a skip reconcile policy the user set.
+	desired := controllers.DesiredResourcesForDelete(ctx, s.scope.ControlPlane.Spec.Resources)
+	if err := s.newResourceReconciler(s.scope.ControlPlane, desired).Delete(ctx); err != nil {
 		return fmt.Errorf("failed to delete ASO resources: %w", err)
 	}
 	return nil
