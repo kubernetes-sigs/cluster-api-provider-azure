@@ -637,6 +637,8 @@ func getFakeAzureClusterIdentity(changes ...func(*infrav1.AzureClusterIdentity))
 			Type:     infrav1.ServicePrincipal,
 			ClientID: "fake-client-id",
 			TenantID: "fake-tenant-id",
+
+			AllowedNamespaces: &infrav1.AllowedNamespaces{},
 		},
 	}
 

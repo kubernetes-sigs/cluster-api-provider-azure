@@ -129,6 +129,8 @@ func TestAzureMachinePoolReconcilePaused(t *testing.T) {
 				Namespace: "default",
 			},
 			TenantID: "fake-tenantid",
+
+			AllowedNamespaces: &infrav1.AllowedNamespaces{},
 		},
 	}
 	fakeSecret := &corev1.Secret{

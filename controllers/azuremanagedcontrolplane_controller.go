@@ -188,6 +188,7 @@ func (amcpr *AzureManagedControlPlaneReconciler) Reconcile(ctx context.Context, 
 		CredentialCache:     amcpr.CredentialCache,
 	})
 	if err != nil {
+		markNamespaceNotAllowedByIdentity(ctx, amcpr.Client, azureControlPlane, err)
 		return reconcile.Result{}, errors.Wrap(err, "failed to create scope")
 	}
 
@@ -197,6 +198,10 @@ func (amcpr *AzureManagedControlPlaneReconciler) Reconcile(ctx context.Context, 
 			reterr = err
 		}
 	}()
+
+	// The scope only exists if the identity can be used, so clear any earlier identity failure, also
+	// while the cluster is paused.
+	clearNamespaceNotAllowedByIdentity(azureControlPlane)
 
 	// Return early if the object or Cluster is paused.
 	if annotations.IsPaused(cluster, azureControlPlane) {
