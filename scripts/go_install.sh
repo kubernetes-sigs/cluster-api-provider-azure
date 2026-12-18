@@ -43,7 +43,8 @@ rm "${GOBIN}/${2}"* 2> /dev/null || true
 # CI images may have an older Go as the default, and `go install module@version`
 # uses the module's own go.mod for toolchain selection, which may not require
 # the newer Go version needed to process this project's source files.
-if [ -f go.mod ]; then
+# Callers can set GOTOOLCHAIN=auto for tools that require a newer Go.
+if [ -f go.mod ] && [ "${GOTOOLCHAIN:-}" != "auto" ]; then
   toolchain=$(sed -n 's/^toolchain //p' go.mod)
   if [ -n "${toolchain}" ]; then
     export GOTOOLCHAIN="${toolchain}"
