@@ -304,6 +304,8 @@ spec:
                           When set to "AzureUSSecCloud", the AZURE_ENVIRONMENT_FILEPATH environment
                           variable must be set on the controller, pointing to a JSON file containing
                           the dynamically-discovered cloud endpoints for the air-gapped environment.
+                          The OpenShift Installer sets "AzureStackCloud" on the self-managed
+                          AzureCluster and does not create AKS resources for Azure Stack Hub.
 
                           [ASO docs]: https://azure.github.io/azure-service-operator/guide/aso-controller-settings-options/
                         type: string
