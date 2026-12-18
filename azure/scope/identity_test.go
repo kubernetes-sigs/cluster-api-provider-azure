@@ -1111,3 +1111,229 @@ func TestAzureClientsHashKeyCredentialsSource(t *testing.T) {
 	}
 	g.Expect(hashKey(t, msi)).To(Equal(before.HashKey()))
 }
+
+// TestGetTokenCredentialClientSecretNamespace verifies that an identity can
+// only use a client Secret in its own namespace, and that a reference to
+// another namespace fails before the Secret is read.
+func TestGetTokenCredentialClientSecretNamespace(t *testing.T) {
+	const (
+		identityNamespace  = "tenant-a"
+		protectedNamespace = "capz-system"
+		secretName         = "identity-secret"
+	)
+	secretTypes := []infrav1.IdentityType{
+		infrav1.ServicePrincipal,
+		infrav1.ManualServicePrincipal,
+		infrav1.ServicePrincipalCertificate,
+	}
+	refs := []struct {
+		name            string
+		secretNamespace string
+		wantErr         bool
+	}{
+		{name: "same namespace", secretNamespace: identityNamespace},
+		{name: "empty namespace defaults to identity namespace", secretNamespace: ""},
+		{name: "protected namespace", secretNamespace: protectedNamespace, wantErr: true},
+	}
+
+	scheme := runtime.NewScheme()
+	_ = infrav1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	for _, identityType := range secretTypes {
+		for _, ref := range refs {
+			t.Run(string(identityType)+"/"+ref.name, func(t *testing.T) {
+				g := NewWithT(t)
+				identity := &infrav1.AzureClusterIdentity{
+					ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: identityNamespace},
+					Spec: infrav1.AzureClusterIdentitySpec{
+						Type:         identityType,
+						TenantID:     fakeTenantID,
+						ClientID:     fakeClientID,
+						ClientSecret: corev1.SecretReference{Name: secretName, Namespace: ref.secretNamespace},
+						// Allow the cluster's namespace, so only the clientSecret rule decides.
+						AllowedNamespaces: &infrav1.AllowedNamespaces{NamespaceList: []string{identityNamespace}},
+					},
+				}
+				ownSecret := &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: identityNamespace},
+					Data:       map[string][]byte{AzureSecretKey: []byte("tenant-secret")},
+				}
+				protectedSecret := &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: protectedNamespace},
+					Data:       map[string][]byte{AzureSecretKey: []byte("protected-secret")},
+				}
+				var secretReads []client.ObjectKey
+				fakeClient := fake.NewClientBuilder().
+					WithScheme(scheme).
+					WithObjects(identity, ownSecret, protectedSecret).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							if _, ok := obj.(*corev1.Secret); ok {
+								secretReads = append(secretReads, key)
+							}
+							return c.Get(ctx, key, obj, opts...)
+						},
+					}).
+					Build()
+
+				mockCtrl := gomock.NewController(t)
+				cache := mock_azure.NewMockCredentialCache(mockCtrl)
+				if !ref.wantErr {
+					if identityType == infrav1.ServicePrincipalCertificate {
+						cache.EXPECT().GetOrStoreClientCert(fakeTenantID, fakeClientID, []byte("tenant-secret"), gomock.Nil(), gomock.Any())
+					} else {
+						cache.EXPECT().GetOrStoreClientSecret(fakeTenantID, fakeClientID, "tenant-secret", gomock.Any())
+					}
+				}
+
+				provider, err := NewAzureCredentialsProvider(t.Context(), cache, fakeClient,
+					&corev1.ObjectReference{Name: identity.Name, Namespace: identity.Namespace}, identityNamespace)
+				g.Expect(err).NotTo(HaveOccurred())
+				_, err = provider.GetTokenCredential(t.Context(), "", "", "")
+				if ref.wantErr {
+					g.Expect(err).To(MatchError(ContainSubstring("spec.clientSecret.namespace must be empty or match")))
+					g.Expect(secretReads).To(BeEmpty())
+					return
+				}
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(secretReads).To(ConsistOf(client.ObjectKey{Namespace: identityNamespace, Name: secretName}))
+			})
+		}
+	}
+}
+
+// TestGetIdentitySecretNamespace pins the namespace check to the helper that
+// every read of the spec.clientSecret Secret goes through, including callers
+// that do not use GetClientSecret.
+func TestGetIdentitySecretNamespace(t *testing.T) {
+	g := NewWithT(t)
+	scheme := runtime.NewScheme()
+	g.Expect(corev1.AddToScheme(scheme)).To(Succeed())
+
+	ownSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "identity-secret", Namespace: "tenant-a"},
+		Data: map[string][]byte{
+			AzureSecretKey: []byte("tenant-secret"),
+			"certificate":  []byte("tenant-cert"),
+		},
+	}
+	protectedSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "identity-secret", Namespace: "capz-system"},
+		Data: map[string][]byte{
+			AzureSecretKey: []byte("protected-secret"),
+			"certificate":  []byte("protected-cert"),
+		},
+	}
+
+	for _, identityType := range []infrav1.IdentityType{infrav1.ServicePrincipal, infrav1.ManualServicePrincipal, infrav1.ServicePrincipalCertificate} {
+		t.Run(string(identityType), func(t *testing.T) {
+			g := NewWithT(t)
+			secretReads := 0
+			kubeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(ownSecret, protectedSecret).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*corev1.Secret); ok {
+							secretReads++
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
+			provider := func(secretNamespace string) *AzureCredentialsProvider {
+				return &AzureCredentialsProvider{
+					Client: kubeClient,
+					Identity: &infrav1.AzureClusterIdentity{
+						ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: "tenant-a"},
+						Spec: infrav1.AzureClusterIdentitySpec{
+							Type:         identityType,
+							ClientSecret: corev1.SecretReference{Name: "identity-secret", Namespace: secretNamespace},
+						},
+					},
+				}
+			}
+
+			secret, err := provider("capz-system").getIdentitySecret(t.Context())
+			g.Expect(err).To(MatchError(infrav1.ErrClientSecretNamespaceNotAllowed))
+			g.Expect(secret).To(BeNil())
+			g.Expect(secretReads).To(BeZero())
+
+			for _, ns := range []string{"tenant-a", ""} {
+				secret, err = provider(ns).getIdentitySecret(t.Context())
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(secret.Namespace).To(Equal("tenant-a"))
+				g.Expect(secret.Data).To(HaveKeyWithValue("certificate", []byte("tenant-cert")))
+			}
+		})
+	}
+}
+
+// TestGetTokenCredentialClientSecretDefaultsToIdentityNamespace covers a
+// cluster that uses an identity from another namespace with the Secret
+// reference namespace omitted. The Secret must be read from the identity's
+// namespace, not the cluster's.
+func TestGetTokenCredentialClientSecretDefaultsToIdentityNamespace(t *testing.T) {
+	const (
+		clusterNamespace  = "cluster-ns"
+		identityNamespace = "identity-ns"
+		secretName        = "identity-secret"
+	)
+	scheme := runtime.NewScheme()
+	_ = infrav1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+
+	for _, identityType := range []infrav1.IdentityType{infrav1.ServicePrincipal, infrav1.ManualServicePrincipal, infrav1.ServicePrincipalCertificate} {
+		t.Run(string(identityType), func(t *testing.T) {
+			g := NewWithT(t)
+			identity := &infrav1.AzureClusterIdentity{
+				ObjectMeta: metav1.ObjectMeta{Name: "identity", Namespace: identityNamespace},
+				Spec: infrav1.AzureClusterIdentitySpec{
+					Type:              identityType,
+					TenantID:          fakeTenantID,
+					ClientID:          fakeClientID,
+					ClientSecret:      corev1.SecretReference{Name: secretName},
+					AllowedNamespaces: &infrav1.AllowedNamespaces{NamespaceList: []string{clusterNamespace}},
+				},
+			}
+			identitySecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: identityNamespace},
+				Data:       map[string][]byte{AzureSecretKey: []byte("identity-ns-secret")},
+			}
+			// A same-named Secret in the cluster namespace must not be used.
+			clusterSecret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: clusterNamespace},
+				Data:       map[string][]byte{AzureSecretKey: []byte("cluster-ns-secret")},
+			}
+			var secretReads []client.ObjectKey
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(identity, identitySecret, clusterSecret).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*corev1.Secret); ok {
+							secretReads = append(secretReads, key)
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
+
+			mockCtrl := gomock.NewController(t)
+			cache := mock_azure.NewMockCredentialCache(mockCtrl)
+			if identityType == infrav1.ServicePrincipalCertificate {
+				cache.EXPECT().GetOrStoreClientCert(fakeTenantID, fakeClientID, []byte("identity-ns-secret"), gomock.Nil(), gomock.Any())
+			} else {
+				cache.EXPECT().GetOrStoreClientSecret(fakeTenantID, fakeClientID, "identity-ns-secret", gomock.Any())
+			}
+
+			provider, err := NewAzureCredentialsProvider(t.Context(), cache, fakeClient,
+				&corev1.ObjectReference{Name: identity.Name, Namespace: identityNamespace}, clusterNamespace)
+			g.Expect(err).NotTo(HaveOccurred())
+			_, err = provider.GetTokenCredential(t.Context(), "", "", "")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(secretReads).To(ConsistOf(client.ObjectKey{Namespace: identityNamespace, Name: secretName}))
+		})
+	}
+}

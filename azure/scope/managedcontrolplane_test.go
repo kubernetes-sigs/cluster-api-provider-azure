@@ -83,7 +83,7 @@ func TestNewManagedControlPlaneScope(t *testing.T) {
 			AllowedNamespaces: &infrav1.AllowedNamespaces{},
 		},
 	}
-	fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
+	fakeSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}, Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
 	initObjects := []runtime.Object{input.ControlPlane, fakeIdentity, fakeSecret}
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(initObjects...).Build()
 

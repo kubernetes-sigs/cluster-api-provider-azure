@@ -62,10 +62,41 @@ Deploy this resource to your cluster:
 kubectl apply -f azure-cluster-identity.yaml
 ```
 
-A Kubernetes Secret should also be created to store the client password:
+### Client Secret namespace
+
+The Secret named by `spec.clientSecret` must be in the same namespace as the `AzureClusterIdentity`. Set `spec.clientSecret.namespace` to the identity's namespace, or leave it empty: CAPZ versions with this rule read an empty namespace as the identity's namespace. Earlier versions do not, so set the namespace explicitly in any manifest that an earlier version might still reconcile.
+
+CAPZ enforces the rule in two places:
+
+- **Admission, for every identity type.** The validating webhook rejects creating an `AzureClusterIdentity` whose `spec.clientSecret.namespace` names another namespace, and rejects updates that change `spec.clientSecret` to such a value. This applies even to types that never read the Secret, such as `WorkloadIdentity` or `UserAssignedMSI`. An update that leaves an existing invalid `spec.clientSecret` unchanged, such as adding a finalizer, is allowed with a warning.
+- **Reconciliation, only when CAPZ reads the Secret.** The `ServicePrincipal` and `ManualServicePrincipal` types, and `ServicePrincipalCertificate` without `certPath`, read the Secret for their Azure credentials, and the controllers check the reference before every read. An identity stored before this rule existed fails with `spec.clientSecret.namespace must be empty or match the AzureClusterIdentity namespace`: CAPZ does not write or update the cluster's ASO Secret, and clusters that use the identity cannot reconcile, and cannot finish deletion, until the reference is fixed: CAPZ needs the identity's credentials to delete the cluster's Azure resources, so a deleted cluster keeps its finalizers until then.
+
+Without this rule, anyone allowed to create an `AzureClusterIdentity` could point it at a Secret in a namespace they cannot read, such as the CAPZ controller's namespace, and have CAPZ use those credentials for their cluster.
+
+#### Before upgrading
+
+Find identities whose `spec.clientSecret.namespace` names another namespace:
 
 ```bash
-kubectl create secret generic "${AZURE_CLUSTER_IDENTITY_SECRET_NAME}" --from-literal=clientSecret="${AZURE_CLIENT_SECRET}"
+kubectl get azureclusteridentities -A -o json | jq -r '.items[] | select((.spec.clientSecret.namespace // "") as $ns | $ns != "" and $ns != .metadata.namespace) | "\(.metadata.namespace)/\(.metadata.name) type=\(.spec.type) certPath=\(.spec.certPath // "") -> \(.spec.clientSecret.namespace)/\(.spec.clientSecret.name)"'
+```
+
+Fix each one before upgrading:
+
+- **If CAPZ reads the Secret** (`ServicePrincipal`, `ManualServicePrincipal`, or `ServicePrincipalCertificate` with an empty `certPath`): create the Secret in the identity's namespace, then update `spec.clientSecret` to name it, with `spec.clientSecret.namespace` set explicitly to the identity's namespace. Do not leave the namespace empty yet: the version you are upgrading from cannot read a Secret with an empty namespace, so its clusters would stop reconciling until the upgrade. You can drop the namespace after upgrading.
+- **If CAPZ does not read the Secret** (`WorkloadIdentity`, `UserAssignedMSI`, and `ServicePrincipalCertificate` with `certPath` set): remove `spec.clientSecret` from the identity instead of creating a Secret. The reference is unused, but admission still rejects it whenever the identity is created again, for example by `clusterctl move` or a GitOps tool.
+- **`UserAssignedIdentityCredential`**: CAPZ versions with this rule don't read the Secret for this type either, so remove `spec.clientSecret`, but only after upgrading. Earlier versions need `spec.clientSecret` to name an existing Secret to write the cluster's ASO Secret, even though they use none of its contents.
+
+If you upgrade first, fix the identities the same way as soon as possible, so the clusters that use them can reconcile and be deleted.
+
+To share one identity across namespaces, keep the identity and its Secret together and use `allowedNamespaces` to choose which cluster namespaces can use it.
+
+Templates that create an `AzureClusterIdentity` together with the cluster, such as the `private-link` flavor, leave `spec.clientSecret.namespace` unset so the reference follows the identity into the namespace `clusterctl generate cluster --target-namespace` puts it in. Create the Secret in that same namespace. These templates rely on the empty-namespace behavior, so use them with a CAPZ version that includes this rule.
+
+A Kubernetes Secret should also be created, in the identity's namespace, to store the client password:
+
+```bash
+kubectl create secret generic "${AZURE_CLUSTER_IDENTITY_SECRET_NAME}" --namespace default --from-literal=clientSecret="${AZURE_CLIENT_SECRET}"
 ```
 
 The resulting Secret should look similar to the following example:
@@ -111,10 +142,10 @@ openssl pkcs12 -export -in fileWithCertAndPrivateKey.pem -out ad-sp-cert.pfx -pa
 
 The `-certpbe`, `-keypbe` and `-macalg` options are required with OpenSSL 3 and later, whose default PKCS#12 encryption the Azure SDK cannot read.
 
-Create a k8s secret with the certificate and password:
+Create a k8s secret with the certificate and password in the identity's namespace (see [Client Secret namespace](#client-secret-namespace)):
 
 ```bash
-kubectl create secret generic "${AZURE_CLUSTER_IDENTITY_SECRET_NAME}" --from-file=certificate=ad-sp-cert.pfx --from-literal=password=<password>
+kubectl create secret generic "${AZURE_CLUSTER_IDENTITY_SECRET_NAME}" --namespace default --from-file=certificate=ad-sp-cert.pfx --from-literal=password=<password>
 ```
 
 The resulting Secret should look similar to the following example:
@@ -200,20 +231,20 @@ CAPZ versions with `--identity-cert-path-allowed-dirs` refuse `certPath` as soon
 
 **Move the certificate into a Secret (recommended).** Do this before upgrading:
 
-1. Create a Secret holding the certificate and its unencrypted private key, in PEM format, under both the `certificate` and `clientSecret` keys:
+1. Create a Secret in the identity's namespace (see [Client Secret namespace](#client-secret-namespace)) holding the certificate and its unencrypted private key, in PEM format, under both the `certificate` and `clientSecret` keys:
 
    ```bash
-   kubectl create secret generic "${AZURE_CLUSTER_IDENTITY_SECRET_NAME}" \
+   kubectl create secret generic "${AZURE_CLUSTER_IDENTITY_SECRET_NAME}" --namespace <identity-namespace> \
      --from-file=certificate=fileWithCertAndPrivateKey.pem \
      --from-file=clientSecret=fileWithCertAndPrivateKey.pem
    ```
 
    Older CAPZ versions authenticate with the `clientSecret` key but copy the `certificate` key into the ASO Secret, so both are needed until the upgrade is done. Don't switch to a password-protected PKCS#12 file yet: older versions ignore the `password` key when CAPZ itself authenticates.
-2. Reference the Secret and remove `certPath` in the same update. `certPath` takes precedence over `clientSecret` while it is set.
+2. Reference the Secret and remove `certPath` in the same update. `certPath` takes precedence over `clientSecret` while it is set. Set the Secret namespace explicitly to the identity's namespace: older CAPZ versions cannot read a Secret reference with an empty namespace.
 
    ```bash
    kubectl patch azureclusteridentity <identity-name> -n <identity-namespace> --type=merge \
-     -p '{"spec":{"certPath":null,"clientSecret":{"name":"<secret-name>","namespace":"<secret-namespace>"}}}'
+     -p '{"spec":{"certPath":null,"clientSecret":{"name":"<secret-name>","namespace":"<identity-namespace>"}}}'
    ```
 
 3. Check that the clusters using the identity still reconcile, then upgrade CAPZ.
