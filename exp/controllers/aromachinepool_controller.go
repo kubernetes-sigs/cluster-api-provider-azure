@@ -203,7 +203,7 @@ func (ampr *AROMachinePoolReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		}
 	}()
 
-	// Pausing and deleting don't depend on the owners or the control plane, so they're handled before they're
+	// Pausing and deleting don't require the owners or the control plane, so they're handled before they're
 	// required.
 	if isPaused(ownerCluster, infraPool) {
 		return ampr.reconcilePause(ctx, mpScope)
@@ -314,14 +314,15 @@ func (ampr *AROMachinePoolReconciler) reconcilePause(ctx context.Context, mpScop
 	return ctrl.Result{}, nil
 }
 
-// reconcileDelete deletes the ASO resources and removes the finalizer once they're gone. It doesn't depend on the
+// reconcileDelete deletes the ASO resources and removes the finalizer once they're gone. It doesn't require the
 // owners.
 //
 // When the whole cluster is deleted, the node pool is left to the deletion of its HcpOpenShiftCluster: ARO-HCP
 // forbids deleting the last node pool of a cluster, and CAPI deletes the control plane only after the MachinePools,
-// so deleting the node pool and waiting for it would never finish. Removing the finalizer lets the garbage collector
-// delete the ASO node pool. A CAPZ skip reconcile policy left on it is harmless: ASO then only removes the Kubernetes
-// object, and deleting the HcpOpenShiftCluster deletes the node pool in Azure.
+// so deleting the node pool and waiting for it would never finish. The node pool is paused first, as
+// AzureManagedMachinePool does for AKS agent pools: ASO then doesn't issue an Azure delete for it when the garbage
+// collector deletes it, which ARO-HCP would reject for the last node pool and which could conflict with the deletion
+// of the HcpOpenShiftCluster for any node pool. Deleting the HcpOpenShiftCluster deletes the node pools in Azure.
 func (ampr *AROMachinePoolReconciler) reconcileDelete(ctx context.Context, mpScope *scope.AROMachinePoolScope) (ctrl.Result, error) {
 	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.AROMachinePoolReconciler.reconcileDelete")
 	defer done()
@@ -331,6 +332,14 @@ func (ampr *AROMachinePoolReconciler) reconcileDelete(ctx context.Context, mpSco
 	infraPool := mpScope.InfraMachinePool
 	if cluster := mpScope.Cluster; cluster != nil && !cluster.DeletionTimestamp.IsZero() {
 		log.V(4).Info("leaving the node pool to the deletion of the HcpOpenShiftCluster", "cluster", cluster.Name)
+		if err := ampr.newMachinePoolService(mpScope).Pause(ctx); err != nil {
+			// A reconcile policy the user set, or a spec that can't be validated, doesn't change on a retry: it
+			// mustn't block the cluster deletion, and ASO still handles the node pool its parent deleted.
+			if !errors.Is(err, reconcile.TerminalError(nil)) {
+				return ctrl.Result{}, fmt.Errorf("failed to pause the node pool of AROMachinePool %s/%s before the cluster deletion: %w", infraPool.Namespace, infraPool.Name, err)
+			}
+			log.Info("not pausing the node pool before the cluster deletion", "reason", err.Error())
+		}
 	} else {
 		if err := ampr.newMachinePoolService(mpScope).Delete(ctx); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to delete AROMachinePool %s/%s: %w", infraPool.Namespace, infraPool.Name, err)

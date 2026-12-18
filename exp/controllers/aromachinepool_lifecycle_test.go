@@ -56,8 +56,25 @@ const (
 // the shared ASO resource reconciler: pausing applies ASO's skip reconcile policy, resuming removes it, and deleting a
 // node pool that CAPZ paused before removes the policy, so ASO deletes it in Azure, and keeps the finalizer until it's
 // gone.
-func TestAROMachinePoolReconciler_PauseResumeDeleteLifecycle(t *testing.T) {
-	g := NewWithT(t)
+// aroMachinePoolLifecycleEnv runs the AROMachinePool controller with the real machine pool service and the shared ASO
+// resource reconciler on a fake client, for an AROMachinePool whose ready node pool is controlled by it.
+type aroMachinePoolLifecycleEnv struct {
+	c        client.Client
+	cluster  *clusterv1.Cluster
+	nodePool *unstructured.Unstructured
+	// reconcileOnce reconciles the AROMachinePool and expects no error.
+	reconcileOnce     func() ctrl.Result
+	getAROMachinePool func() *infrav2exp.AROMachinePool
+	// nodePoolPolicy returns the reconcile policy of the node pool, empty without one.
+	nodePoolPolicy   func() string
+	setClusterPaused func(bool)
+	mpKey            types.NamespacedName
+	nodePoolKey      client.ObjectKey
+}
+
+// newAROMachinePoolLifecycleEnv returns the environment of an AROMachinePool whose Cluster is paused.
+func newAROMachinePoolLifecycleEnv(t *testing.T, g *WithT) *aroMachinePoolLifecycleEnv {
+	t.Helper()
 	ctx := t.Context()
 
 	scheme := runtime.NewScheme()
@@ -162,6 +179,20 @@ func TestAROMachinePoolReconciler_PauseResumeDeleteLifecycle(t *testing.T) {
 		g.Expect(c.Update(ctx, cluster)).To(Succeed())
 	}
 
+	return &aroMachinePoolLifecycleEnv{
+		c: c, cluster: cluster, nodePool: nodePool,
+		reconcileOnce: reconcileOnce, getAROMachinePool: getAROMachinePool, nodePoolPolicy: nodePoolPolicy, setClusterPaused: setClusterPaused,
+		mpKey: mpKey, nodePoolKey: nodePoolKey,
+	}
+}
+
+func TestAROMachinePoolReconciler_PauseResumeDeleteLifecycle(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	env := newAROMachinePoolLifecycleEnv(t, g)
+	c, nodePool, mpKey, nodePoolKey := env.c, env.nodePool, env.mpKey, env.nodePoolKey
+	reconcileOnce, getAROMachinePool, nodePoolPolicy, setClusterPaused := env.reconcileOnce, env.getAROMachinePool, env.nodePoolPolicy, env.setClusterPaused
+
 	// Pausing applies the skip policy and allows a move, without changing the readiness.
 	reconcileOnce()
 	g.Expect(nodePoolPolicy()).To(Equal(string(asoannotations.ReconcilePolicySkip)))
@@ -203,4 +234,33 @@ func TestAROMachinePoolReconciler_PauseResumeDeleteLifecycle(t *testing.T) {
 	g.Expect(reconcileOnce()).To(Equal(ctrl.Result{}))
 	err := c.Get(ctx, mpKey, &infrav2exp.AROMachinePool{})
 	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the AROMachinePool must be gone once its node pool is: %v", err)
+}
+
+// TestAROMachinePoolReconciler_ClusterDeletionLifecycle runs the controller with the real machine pool service and the
+// shared ASO resource reconciler while the whole cluster is deleted: the node pool gets ASO's skip reconcile policy, so
+// ASO doesn't delete it in Azure, which ARO-HCP rejects for the last node pool, and the AROMachinePool is gone without
+// waiting for it. The HcpOpenShiftCluster deletion deletes the node pool in Azure.
+func TestAROMachinePoolReconciler_ClusterDeletionLifecycle(t *testing.T) {
+	g := NewWithT(t)
+	ctx := t.Context()
+	env := newAROMachinePoolLifecycleEnv(t, g)
+	env.setClusterPaused(false)
+	env.reconcileOnce()
+	g.Expect(env.nodePoolPolicy()).To(BeEmpty())
+
+	g.Expect(env.c.Get(ctx, client.ObjectKeyFromObject(env.cluster), env.cluster)).To(Succeed())
+	env.cluster.Finalizers = []string{"test"}
+	g.Expect(env.c.Update(ctx, env.cluster)).To(Succeed())
+	g.Expect(env.c.Delete(ctx, env.cluster)).To(Succeed())
+	g.Expect(env.c.Delete(ctx, env.getAROMachinePool())).To(Succeed())
+
+	g.Expect(env.reconcileOnce()).To(Equal(ctrl.Result{}))
+	err := env.c.Get(ctx, env.mpKey, &infrav2exp.AROMachinePool{})
+	g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the AROMachinePool must not wait for the node pool: %v", err)
+	live := &unstructured.Unstructured{}
+	live.SetGroupVersionKind(env.nodePool.GroupVersionKind())
+	g.Expect(env.c.Get(ctx, env.nodePoolKey, live)).To(Succeed())
+	g.Expect(live.GetDeletionTimestamp()).To(BeNil(), "CAPZ must leave the node pool to the garbage collector")
+	g.Expect(live.GetAnnotations()).To(HaveKeyWithValue(asoannotations.ReconcilePolicy, string(asoannotations.ReconcilePolicySkip)),
+		"ASO must not delete the node pool in Azure when the garbage collector deletes it")
 }

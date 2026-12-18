@@ -395,16 +395,75 @@ func TestAROMachinePoolReconciler_ReconcileDelete(t *testing.T) {
 	}
 
 	// ARO-HCP forbids deleting the last node pool of a cluster: the deletion of the HcpOpenShiftCluster deletes it.
+	expectLeftToClusterDeletion := func(t *testing.T, g *WithT, c client.Client, svc *fakeMachinePoolService, result ctrl.Result, err error) {
+		t.Helper()
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result).To(Equal(ctrl.Result{}))
+		g.Expect(svc.paused).To(Equal(1), "the node pool must be paused, so ASO doesn't delete it in Azure")
+		err = c.Get(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: testMachinePoolName}, &infrav2exp.AROMachinePool{})
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the finalizer must be removed: %v", err)
+	}
+
 	t.Run("leaves the node pool to the cluster deletion", func(t *testing.T) {
 		g := NewWithT(t)
 		c, r, svc := newMPControllerTest(t, mpControllerFixture{deleting: true, clusterDeleting: true, resourceStatuses: pending})
 		result, err := reconcileMP(t, r)
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(result).To(Equal(ctrl.Result{}))
+		expectLeftToClusterDeletion(t, g, c, svc, result, err)
 		g.Expect(svc.deleted).To(BeZero(), "the node pool must not be deleted on its own")
-		err = c.Get(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: testMachinePoolName}, &infrav2exp.AROMachinePool{})
-		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the finalizer must be removed: %v", err)
 	})
+
+	t.Run("leaves a node pool already being deleted to the cluster deletion", func(t *testing.T) {
+		g := NewWithT(t)
+		c, r, svc := newMPControllerTest(t, mpControllerFixture{deleting: true, resourceStatuses: pending})
+		result, err := reconcileMP(t, r)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result).To(Equal(ctrl.Result{RequeueAfter: aroMachinePoolDeleteRequeueAfter}))
+		g.Expect(svc.deleted).To(Equal(1))
+
+		// The cluster is deleted while the node pool deletion waits, for example on the last node pool.
+		cluster := &clusterv1.Cluster{}
+		g.Expect(c.Get(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: testClusterName}, cluster)).To(Succeed())
+		cluster.Finalizers = []string{"test"}
+		g.Expect(c.Update(t.Context(), cluster)).To(Succeed())
+		g.Expect(c.Delete(t.Context(), cluster)).To(Succeed())
+
+		result, err = reconcileMP(t, r)
+		expectLeftToClusterDeletion(t, g, c, svc, result, err)
+		g.Expect(svc.deleted).To(Equal(1), "the node pool must not be deleted again")
+	})
+
+	t.Run("doesn't block the cluster deletion on a reconcile policy the user set", func(t *testing.T) {
+		g := NewWithT(t)
+		c, r, svc := newMPControllerTest(t, mpControllerFixture{deleting: true, clusterDeleting: true, resourceStatuses: pending})
+		svc.pauseErr = reconcile.TerminalError(errors.New(`reconcile policy is "detach-on-delete", set outside of CAPZ`))
+		result, err := reconcileMP(t, r)
+		expectLeftToClusterDeletion(t, g, c, svc, result, err)
+	})
+
+	t.Run("retries pausing the node pool before the cluster deletion", func(t *testing.T) {
+		g := NewWithT(t)
+		c, r, svc := newMPControllerTest(t, mpControllerFixture{deleting: true, clusterDeleting: true, resourceStatuses: pending})
+		svc.pauseErr = errors.New("conflict")
+		_, err := reconcileMP(t, r)
+		g.Expect(err).To(MatchError(ContainSubstring("conflict")))
+		g.Expect(getMP(t, c).Finalizers).To(ContainElement(infrav2exp.AROMachinePoolFinalizer))
+	})
+
+	// A pause takes precedence over the deletion, also when the cluster is deleted.
+	for name, f := range map[string]mpControllerFixture{
+		"cluster paused": {initialized: true, deleting: true, clusterDeleting: true, paused: true, resourceStatuses: pending},
+		"pool paused":    {initialized: true, deleting: true, clusterDeleting: true, poolPaused: true, resourceStatuses: pending},
+	} {
+		t.Run("waits for the resume to delete: "+name, func(t *testing.T) {
+			g := NewWithT(t)
+			c, r, svc := newMPControllerTest(t, f)
+			_, err := reconcileMP(t, r)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(svc.paused).To(Equal(1))
+			g.Expect(svc.deleted).To(BeZero())
+			g.Expect(getMP(t, c).Finalizers).To(ContainElement(infrav2exp.AROMachinePoolFinalizer))
+		})
+	}
 
 	t.Run("keeps the finalizer when deleting fails", func(t *testing.T) {
 		g := NewWithT(t)
