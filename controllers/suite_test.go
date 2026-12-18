@@ -65,6 +65,14 @@ var _ = BeforeSuite(func() {
 	Expect(NewAzureManagedMachinePoolReconciler(testEnv, testEnv.GetEventRecorderFor("azuremanagedmachinepool-reconciler"),
 		reconciler.Timeouts{}, "", testEnv.CredentialCache).SetupWithManager(context.Background(), testEnv.Manager, Options{Options: controller.Options{MaxConcurrentReconciles: 1}})).To(Succeed())
 
+	// The ASO secret controller only issues credentials for owners with this watch-filter label, so it
+	// leaves the other specs' clusters alone.
+	Expect((&ASOSecretReconciler{
+		Client:           testEnv,
+		Recorder:         testEnv.GetEventRecorderFor("asosecret-reconciler"),
+		WatchFilterValue: asoSecretEnvtestWatchFilter,
+		CredentialCache:  testEnv.CredentialCache,
+	}).SetupWithManager(context.Background(), testEnv.Manager, controller.Options{MaxConcurrentReconciles: 1})).To(Succeed())
 	// +kubebuilder:scaffold:scheme
 
 	ctx, cancel := context.WithCancel(context.Background())
