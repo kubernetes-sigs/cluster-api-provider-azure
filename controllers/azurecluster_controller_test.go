@@ -270,7 +270,7 @@ func TestAzureClusterReconcilePaused(t *testing.T) {
 			AllowedNamespaces: &infrav1.AllowedNamespaces{},
 		},
 	}
-	fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
+	fakeSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: namespace}, Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
 
 	initObjects := []runtime.Object{fakeIdentity, fakeSecret}
 	c := fake.NewClientBuilder().
@@ -499,7 +499,7 @@ func getClusterReconcileInputs(tc TestClusterReconcileInput) (*AzureClusterRecon
 			AllowedNamespaces: &infrav1.AllowedNamespaces{},
 		},
 	}
-	fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
+	fakeSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: namespace}, Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
 
 	objects := []runtime.Object{
 		cluster,

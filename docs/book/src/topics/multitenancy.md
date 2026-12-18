@@ -16,6 +16,8 @@ If this object is nil, no namespaces will be allowed (default behavior, if this 
 A namespace should be either in the NamespaceList or match with Selector to use the identity.
 Please note NamespaceList will take precedence over Selector if both are set.
 
+`allowedNamespaces` controls which cluster namespaces can use an identity. It does not control where the identity's credentials come from: a `spec.clientSecret` Secret must always be in the same namespace as the `AzureClusterIdentity`. CAPZ rejects cross-namespace `spec.clientSecret` references in its admission webhook and checks them again before every read. See [Client Secret namespace](identities.md#client-secret-namespace).
+
 CAPZ enforces `allowedNamespaces` for every identity type, including references from the identity's own namespace, each time any controller resolves the identity into credentials. That covers the AzureCluster, AzureManagedControlPlane, machine, machine pool, azure.json and ASO credential Secret controllers. The check runs before CAPZ reads the identity's Secret or certificate, or requests a token.
 
 Removing a cluster's namespace from `allowedNamespaces` (or removing the namespace label that `selector` matched), or deleting the identity, revokes that cluster's access to it:
@@ -89,10 +91,10 @@ Deploy this resource to your cluster:
 kubectl apply -f azure-cluster-identity.yaml
 ```
 
-A Kubernetes Secret should also be created to store the client password:
+A Kubernetes Secret should also be created, in the identity's namespace, to store the client password:
 
 ```bash
-kubectl create secret generic "${AZURE_CLUSTER_IDENTITY_SECRET_NAME}" --from-literal=clientSecret="${AZURE_CLIENT_SECRET}"
+kubectl create secret generic "${AZURE_CLUSTER_IDENTITY_SECRET_NAME}" --namespace default --from-literal=clientSecret="${AZURE_CLIENT_SECRET}"
 ```
 
 The resulting Secret should look similar to the following example:
