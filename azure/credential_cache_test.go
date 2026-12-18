@@ -23,8 +23,10 @@ import (
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
+	"github.com/go-logr/logr"
 	. "github.com/onsi/gomega"
 	"github.com/pkg/errors"
 )
@@ -133,4 +135,52 @@ func TestGetOrStoreAzureCLI(t *testing.T) {
 	otherSub, err := cache.GetOrStoreAzureCLI(&azidentity.AzureCLICredentialOptions{Subscription: "sub-b"})
 	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(otherSub).NotTo(BeIdenticalTo(withSub))
+}
+
+// uamiCountingFactory counts user-assigned identity credentials it creates.
+// Other credential types are not used by the test and would panic.
+type uamiCountingFactory struct {
+	credentialFactory
+	paths []string
+}
+
+func (f *uamiCountingFactory) newUserAssignedManagedIdentityCredentials(_ context.Context, credsPath string, _ azcore.ClientOptions, _ *logr.Logger) (azcore.TokenCredential, error) {
+	f.paths = append(f.paths, credsPath)
+	return &fakeTokenCredential{tenantID: credsPath}, nil
+}
+
+// TestGetOrStoreUserAssignedManagedIdentityCredentialsKeysOnPath checks that
+// identities that use different credentials files never share a credential.
+func TestGetOrStoreUserAssignedManagedIdentityCredentialsKeysOnPath(t *testing.T) {
+	g := NewGomegaWithT(t)
+	factory := &uamiCountingFactory{}
+	cache := &credentialCache{
+		mut:         new(sync.Mutex),
+		cache:       make(map[credentialCacheKey]azcore.TokenCredential),
+		credFactory: factory,
+	}
+	get := func(credsPath string) azcore.TokenCredential {
+		t.Helper()
+		cred, err := cache.GetOrStoreUserAssignedManagedIdentityCredentials(t.Context(), credsPath, azcore.ClientOptions{}, nil)
+		g.Expect(err).NotTo(HaveOccurred())
+		return cred
+	}
+
+	teamA := get("/etc/capz/mi/team-a.json")
+	teamB := get("/etc/capz/mi/team-b.json")
+	g.Expect(teamB).NotTo(BeIdenticalTo(teamA))
+	g.Expect(factory.paths).To(Equal([]string{"/etc/capz/mi/team-a.json", "/etc/capz/mi/team-b.json"}))
+
+	// The same file, spelled the same or with redundant separators, reuses the credential.
+	g.Expect(get("/etc/capz/mi/team-a.json")).To(BeIdenticalTo(teamA))
+	g.Expect(get("/etc/capz//mi/./team-a.json")).To(BeIdenticalTo(teamA))
+	g.Expect(get("/etc/capz/mi/team-b.json")).To(BeIdenticalTo(teamB))
+	g.Expect(factory.paths).To(HaveLen(2))
+
+	// A different cloud still gets its own credential.
+	other, err := cache.GetOrStoreUserAssignedManagedIdentityCredentials(t.Context(), "/etc/capz/mi/team-a.json",
+		azcore.ClientOptions{Cloud: cloud.AzureChina}, nil)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(other).NotTo(BeIdenticalTo(teamA))
+	g.Expect(factory.paths).To(HaveLen(3))
 }

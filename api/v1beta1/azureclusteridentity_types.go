@@ -70,6 +70,10 @@ type AzureClusterIdentitySpec struct {
 	// UserAssignedIdentityCredentialsPath is the path where an existing JSON file exists containing the JSON format of
 	// a UserAssignedIdentityCredentials struct.
 	// See the msi-dataplane for more details on UserAssignedIdentityCredentials - https://github.com/Azure/msi-dataplane/blob/main/pkg/dataplane/internal/client/models.go#L125
+	// The path must be absolute, must not contain "..", and must be inside an explicitly allowed directory
+	// via the --identity-credentials-path-allowed-dirs controller manager flag. Symlinks under that directory
+	// must be relative and their targets must resolve within the allowed directory. Reading credentials from the
+	// controller manager filesystem is disabled by default.
 	// +optional
 	UserAssignedIdentityCredentialsPath string `json:"userAssignedIdentityCredentialsPath,omitempty"`
 	// UserAssignedIdentityCredentialsCloudType is used with UserAssignedIdentityCredentialsPath to specify the Cloud

@@ -84,6 +84,10 @@ type AzureClients struct {
 	clientID         string
 	clientSecret     string
 	subscriptionID   string
+	// credentialsSource identifies where the credential is loaded from when
+	// the tenant and client IDs do not, such as a managed identity
+	// credentials file. HashKey includes it.
+	credentialsSource string
 }
 
 // CloudConfiguration returns the Azure cloud.Configuration for SDK v2 clients.
@@ -123,11 +127,22 @@ func (c *AzureClients) Token() azcore.TokenCredential {
 }
 
 // HashKey returns a base64 url encoded sha256 hash for the Auth scope (Azure TenantID + CloudEnv + SubscriptionID +
-// ClientID).
+// ClientID + identity type, and the credentials source when there is one).
 func (c *AzureClients) HashKey() string {
 	hasher := sha256.New()
 	_, _ = hasher.Write([]byte(c.TenantID() + c.CloudEnvironment() + c.SubscriptionID() + c.ClientID() + string(c.authType)))
+	if c.credentialsSource != "" {
+		// Separate the source so it cannot run into the fields above. Identities
+		// without one keep their earlier hash.
+		_, _ = hasher.Write([]byte("\x00" + c.credentialsSource))
+	}
 	return base64.URLEncoding.EncodeToString(hasher.Sum(nil))
+}
+
+// credentialsSourcer is implemented by credentials providers whose credential
+// is loaded from a source that the tenant and client IDs do not identify.
+type credentialsSourcer interface {
+	credentialsSource() string
 }
 
 func (c *AzureClients) setCredentialsWithProvider(ctx context.Context, subscriptionID, environmentName string, credentialsProvider CredentialsProvider) error {
@@ -158,6 +173,10 @@ func (c *AzureClients) setCredentialsWithProvider(ctx context.Context, subscript
 	c.clientSecret = strings.TrimSuffix(clientSecret, "\n")
 
 	c.authType = credentialsProvider.Type()
+	c.credentialsSource = ""
+	if p, ok := credentialsProvider.(credentialsSourcer); ok {
+		c.credentialsSource = p.credentialsSource()
+	}
 
 	tokenCredential, err := credentialsProvider.GetTokenCredential(ctx, c.ResourceManagerEndpoint, c.activeDirectoryEndpoint, c.tokenAudience, c.subscriptionID)
 	if err != nil {
