@@ -19,11 +19,6 @@ rules:
   - ""
   resources:
   - namespaces
-  verbs:
-  - list
-- apiGroups:
-  - ""
-  resources:
   - nodes
   verbs:
   - get
