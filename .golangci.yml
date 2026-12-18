@@ -260,6 +260,11 @@ linters:
       - linters:
           - staticcheck
         text: 'QF1008: could remove embedded field'
+      # gosec credential/taint rules: false positives in test fixtures.
+      - linters:
+          - gosec
+        path: _test\.go
+        text: '(G101|G705):'
       # We don't care about defer in for loops in test files.
       - linters:
           - gocritic
