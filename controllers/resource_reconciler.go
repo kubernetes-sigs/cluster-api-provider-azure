@@ -124,12 +124,19 @@ func (r *ResourceReconciler) Delete(ctx context.Context) error {
 
 	// Delete is a special case of a normal reconciliation which is equivalent to all resources from spec
 	// being deleted.
-	r.legacyPauseRemovable = sets.New[string]()
+	// A resource is removable only if no entry of the desired spec sets a reconcile policy for it: the webhooks don't
+	// reject duplicate entries, and one without a policy must not remove a skip policy another entry sets.
+	withPolicy := sets.New[string]()
+	withoutPolicy := sets.New[string]()
 	for _, spec := range r.resources {
-		if _, ok := spec.GetAnnotations()[asoannotations.ReconcilePolicy]; !ok {
-			r.legacyPauseRemovable.Insert(resourceKey(spec.GroupVersionKind().GroupKind(), spec.GetName()))
+		key := resourceKey(spec.GroupVersionKind().GroupKind(), spec.GetName())
+		if _, ok := spec.GetAnnotations()[asoannotations.ReconcilePolicy]; ok {
+			withPolicy.Insert(key)
+		} else {
+			withoutPolicy.Insert(key)
 		}
 	}
+	r.legacyPauseRemovable = withoutPolicy.Difference(withPolicy)
 	r.resources = nil
 	return r.reconcile(ctx)
 }
