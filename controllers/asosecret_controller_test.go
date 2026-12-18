@@ -98,6 +98,17 @@ func TestASOSecretReconcile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// spec.userAssignedIdentityCredentialsPath is only read inside an
+	// operator-allowed directory, so copy the sample credentials file into one.
+	credsDir := t.TempDir()
+	credsPath := filepath.Join(credsDir, "credentials.json")
+	credsContent, err := os.ReadFile(userAssignedIdentityCredentialsTestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(credsPath, credsContent, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	certSecretIdentity := getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
 		identity.Spec.Type = infrav1.ServicePrincipalCertificate
 		identity.Spec.ClientSecret = corev1.SecretReference{
@@ -177,9 +188,11 @@ func TestASOSecretReconcile(t *testing.T) {
 		objects     []runtime.Object
 		env         map[string]string
 		certDirs    []string
-		err         string
-		event       string
-		noEvent     string
+		// credentialsDirs is --identity-credentials-path-allowed-dirs.
+		credentialsDirs []string
+		err             string
+		event           string
+		noEvent         string
 		// staleContent allows outsideFileContent to remain in the ASO secret.
 		staleContent bool
 		asoSecret    *corev1.Secret
@@ -673,10 +686,11 @@ func TestASOSecretReconcile(t *testing.T) {
 				}),
 				getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
 					identity.Spec.Type = infrav1.UserAssignedIdentityCredential
-					identity.Spec.UserAssignedIdentityCredentialsPath = userAssignedIdentityCredentialsTestPath
+					identity.Spec.UserAssignedIdentityCredentialsPath = credsPath
 				}),
 				defaultCluster,
 			},
+			credentialsDirs: []string{credsDir},
 			asoSecret: getASOSecret(defaultAzureCluster, func(s *corev1.Secret) {
 				s.Data = map[string][]byte{
 					"AZURE_SUBSCRIPTION_ID": []byte("123"),
@@ -696,10 +710,11 @@ func TestASOSecretReconcile(t *testing.T) {
 				}),
 				getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
 					identity.Spec.Type = infrav1.UserAssignedIdentityCredential
-					identity.Spec.UserAssignedIdentityCredentialsPath = userAssignedIdentityCredentialsTestPath
+					identity.Spec.UserAssignedIdentityCredentialsPath = credsPath
 				}),
 				defaultCluster,
 			},
+			credentialsDirs: []string{credsDir},
 			asoSecret: getASOSecret(defaultAzureManagedControlPlane, func(s *corev1.Secret) {
 				s.Data = map[string][]byte{
 					"AZURE_SUBSCRIPTION_ID": []byte("fooSubscription"),
@@ -719,7 +734,7 @@ func TestASOSecretReconcile(t *testing.T) {
 				}),
 				getASOAzureClusterIdentity(func(identity *infrav1.AzureClusterIdentity) {
 					identity.Spec.Type = infrav1.UserAssignedIdentityCredential
-					identity.Spec.UserAssignedIdentityCredentialsPath = userAssignedIdentityCredentialsTestPath
+					identity.Spec.UserAssignedIdentityCredentialsPath = credsPath
 					// The referenced Secret does not exist. Nothing from it is used for this type.
 					identity.Spec.ClientSecret = corev1.SecretReference{
 						Name:      "fooSecret",
@@ -728,6 +743,7 @@ func TestASOSecretReconcile(t *testing.T) {
 				}),
 				defaultCluster,
 			},
+			credentialsDirs: []string{credsDir},
 			asoSecret: getASOSecret(defaultAzureCluster, func(s *corev1.Secret) {
 				s.Data = map[string][]byte{
 					"AZURE_SUBSCRIPTION_ID": []byte("123"),
@@ -803,6 +819,8 @@ func TestASOSecretReconcile(t *testing.T) {
 			}
 			g.Expect(azure.SetIdentityCertPathAllowedDirs(tc.certDirs)).To(Succeed())
 			t.Cleanup(func() { _ = azure.SetIdentityCertPathAllowedDirs(nil) })
+			g.Expect(azure.SetIdentityCredentialsPathAllowedDirs(tc.credentialsDirs)).To(Succeed())
+			t.Cleanup(func() { _ = azure.SetIdentityCredentialsPathAllowedDirs(nil) })
 			clientBuilder := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(tc.objects...).Build()
 
 			reconciler := &ASOSecretReconciler{

@@ -96,7 +96,7 @@ func TestReadIdentityCredentialsFile(t *testing.T) {
 	certs := filepath.Join(base, "certs")
 	outside := filepath.Join(base, "outside")
 
-	const credsContent = `{"client_id":"x"}` //nolint:gosec // test data, not a credential
+	const credsContent = `{"client_id":"x"}`
 	const secretContent = "other-identity-credentials"
 
 	writeTestFile(t, filepath.Join(allowed, "creds.json"), credsContent)

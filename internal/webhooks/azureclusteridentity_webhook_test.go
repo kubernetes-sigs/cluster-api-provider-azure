@@ -305,7 +305,7 @@ func TestAzureClusterIdentity_ValidateCertPath(t *testing.T) {
 
 func TestAzureClusterIdentity_ValidateCredentialsPath(t *testing.T) {
 	const allowedDir = "/etc/capz/mi"
-	const operatorCreds = "/etc/capz/operator/credentials.json" //nolint:gosec // a path, not a credential
+	const operatorCreds = "/etc/capz/operator/credentials.json"
 	uaiIdentity := func(credsPath string) *infrav1.AzureClusterIdentity {
 		return &infrav1.AzureClusterIdentity{
 			Spec: infrav1.AzureClusterIdentitySpec{
