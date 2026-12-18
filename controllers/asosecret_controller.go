@@ -979,13 +979,17 @@ func (asos *ASOSecretReconciler) createSecretFromClusterIdentity(ctx context.Con
 		newASOSecret.Data[asoconfig.AzureClientCertificate] = certsContent
 		newASOSecret.Data[asoconfig.AzureClientCertificatePassword] = []byte{}
 	} else if identityUsesClientSecret(identity.Spec.Type) {
-		// Fetch identity secret, if it exists
+		// Authorize the reference before reading the identity Secret.
+		secretNamespace, err := identity.ClientSecretNamespace()
+		if err != nil {
+			return nil, err
+		}
 		key := types.NamespacedName{
-			Namespace: identity.Spec.ClientSecret.Namespace,
+			Namespace: secretNamespace,
 			Name:      identity.Spec.ClientSecret.Name,
 		}
 		identitySecret := &corev1.Secret{}
-		err := asos.Get(ctx, key, identitySecret)
+		err = asos.Get(ctx, key, identitySecret)
 		if err != nil {
 			err = errors.Wrap(err, "failed to fetch AzureClusterIdentity secret")
 			if !apierrors.IsNotFound(err) {

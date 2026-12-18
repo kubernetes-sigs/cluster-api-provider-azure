@@ -140,7 +140,7 @@ func TestAzureJSONPoolReconciler(t *testing.T) {
 			AllowedNamespaces: &infrav1.AllowedNamespaces{},
 		},
 	}
-	fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
+	fakeSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}, Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
 
 	cases := map[string]struct {
 		objects []runtime.Object
@@ -345,12 +345,21 @@ func TestAzureJSONPoolReconcilerUserAssignedIdentities(t *testing.T) {
 		Spec: infrav1.AzureClusterIdentitySpec{
 			Type: infrav1.ServicePrincipal,
 			ClientSecret: corev1.SecretReference{
-				Name:      azureMP.Name,
-				Namespace: "fake-ns",
+				Name:      "fake-identity-secret",
+				Namespace: "default",
 			},
 			TenantID: "fake-tenantid",
 
 			AllowedNamespaces: &infrav1.AllowedNamespaces{},
+		},
+	}
+	identitySecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "fake-identity-secret",
+			Namespace: "default",
+		},
+		Data: map[string][]byte{
+			"clientSecret": []byte("fooSecret"),
 		},
 	}
 
@@ -375,7 +384,7 @@ func TestAzureJSONPoolReconcilerUserAssignedIdentities(t *testing.T) {
 		},
 	}
 
-	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(azureMP, ownerMP, cluster, azureCluster, sec, fakeIdentity).Build()
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(azureMP, ownerMP, cluster, azureCluster, sec, fakeIdentity, identitySecret).Build()
 	rec := AzureJSONMachinePoolReconciler{
 		Client:          client,
 		Recorder:        record.NewFakeRecorder(42),
