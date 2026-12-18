@@ -110,8 +110,14 @@ func TestDefaultVirtualNetworkTemplate(t *testing.T) {
 			t.Parallel()
 			setDefaultAzureManagedControlPlaneTemplateVirtualNetwork(logr.Discard(), tc.controlPlaneTemplate)
 			if !reflect.DeepEqual(tc.controlPlaneTemplate, tc.outputTemplate) {
-				expected, _ := json.MarshalIndent(tc.outputTemplate, "", "\t")
-				actual, _ := json.MarshalIndent(tc.controlPlaneTemplate, "", "\t")
+				expected, err := json.MarshalIndent(tc.outputTemplate, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := json.MarshalIndent(tc.controlPlaneTemplate, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
@@ -252,8 +258,14 @@ func TestDefaultSubnetTemplate(t *testing.T) {
 			t.Parallel()
 			setDefaultAzureManagedControlPlaneTemplateSubnet(tc.controlPlaneTemplate)
 			if !reflect.DeepEqual(tc.controlPlaneTemplate, tc.outputTemplate) {
-				expected, _ := json.MarshalIndent(tc.outputTemplate, "", "\t")
-				actual, _ := json.MarshalIndent(tc.controlPlaneTemplate, "", "\t")
+				expected, err := json.MarshalIndent(tc.outputTemplate, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := json.MarshalIndent(tc.controlPlaneTemplate, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
