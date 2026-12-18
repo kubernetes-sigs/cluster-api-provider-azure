@@ -370,7 +370,6 @@ func TestAROMachinePoolReconciler_ReconcileDelete(t *testing.T) {
 	for name, f := range map[string]mpControllerFixture{
 		"waits for the resources":                           {deleting: true, resourceStatuses: pending},
 		"waits for the resources without the control plane": {deleting: true, noControlPlane: true, resourceStatuses: pending},
-		"deletes the node pool when the cluster is deleted": {deleting: true, clusterDeleting: true, resourceStatuses: pending},
 		"deletes without the owner MachinePool":             {deleting: true, noMachinePool: true, resourceStatuses: pending},
 		"deletes without the owner Cluster":                 {deleting: true, noCluster: true, resourceStatuses: pending},
 		"deletes without owner references":                  {deleting: true, noOwnerMachinePool: true, resourceStatuses: pending},
@@ -394,6 +393,18 @@ func TestAROMachinePoolReconciler_ReconcileDelete(t *testing.T) {
 			g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the AROMachinePool must be gone once its finalizer is removed: %v", err)
 		})
 	}
+
+	// ARO-HCP forbids deleting the last node pool of a cluster: the deletion of the HcpOpenShiftCluster deletes it.
+	t.Run("leaves the node pool to the cluster deletion", func(t *testing.T) {
+		g := NewWithT(t)
+		c, r, svc := newMPControllerTest(t, mpControllerFixture{deleting: true, clusterDeleting: true, resourceStatuses: pending})
+		result, err := reconcileMP(t, r)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(result).To(Equal(ctrl.Result{}))
+		g.Expect(svc.deleted).To(BeZero(), "the node pool must not be deleted on its own")
+		err = c.Get(t.Context(), types.NamespacedName{Namespace: testNamespace, Name: testMachinePoolName}, &infrav2exp.AROMachinePool{})
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "the finalizer must be removed: %v", err)
+	})
 
 	t.Run("keeps the finalizer when deleting fails", func(t *testing.T) {
 		g := NewWithT(t)

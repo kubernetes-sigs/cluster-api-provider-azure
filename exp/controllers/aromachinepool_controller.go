@@ -315,8 +315,13 @@ func (ampr *AROMachinePoolReconciler) reconcilePause(ctx context.Context, mpScop
 }
 
 // reconcileDelete deletes the ASO resources and removes the finalizer once they're gone. It doesn't depend on the
-// owners: when the whole cluster is deleted, CAPI deletes the MachinePools before the control plane, so the node pool
-// is deleted, and a CAPZ pause cleared, before its HcpOpenShiftCluster.
+// owners.
+//
+// When the whole cluster is deleted, the node pool is left to the deletion of its HcpOpenShiftCluster: ARO-HCP
+// forbids deleting the last node pool of a cluster, and CAPI deletes the control plane only after the MachinePools,
+// so deleting the node pool and waiting for it would never finish. Removing the finalizer lets the garbage collector
+// delete the ASO node pool. A CAPZ skip reconcile policy left on it is harmless: ASO then only removes the Kubernetes
+// object, and deleting the HcpOpenShiftCluster deletes the node pool in Azure.
 func (ampr *AROMachinePoolReconciler) reconcileDelete(ctx context.Context, mpScope *scope.AROMachinePoolScope) (ctrl.Result, error) {
 	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.AROMachinePoolReconciler.reconcileDelete")
 	defer done()
@@ -324,12 +329,16 @@ func (ampr *AROMachinePoolReconciler) reconcileDelete(ctx context.Context, mpSco
 	log.V(4).Info("reconciling delete")
 
 	infraPool := mpScope.InfraMachinePool
-	if err := ampr.newMachinePoolService(mpScope).Delete(ctx); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to delete AROMachinePool %s/%s: %w", infraPool.Namespace, infraPool.Name, err)
-	}
-	if len(infraPool.Status.Resources) > 0 {
-		log.V(4).Info("waiting for resources to be deleted", "remainingResources", len(infraPool.Status.Resources))
-		return ctrl.Result{RequeueAfter: aroMachinePoolDeleteRequeueAfter}, nil
+	if cluster := mpScope.Cluster; cluster != nil && !cluster.DeletionTimestamp.IsZero() {
+		log.V(4).Info("leaving the node pool to the deletion of the HcpOpenShiftCluster", "cluster", cluster.Name)
+	} else {
+		if err := ampr.newMachinePoolService(mpScope).Delete(ctx); err != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to delete AROMachinePool %s/%s: %w", infraPool.Namespace, infraPool.Name, err)
+		}
+		if len(infraPool.Status.Resources) > 0 {
+			log.V(4).Info("waiting for resources to be deleted", "remainingResources", len(infraPool.Status.Resources))
+			return ctrl.Result{RequeueAfter: aroMachinePoolDeleteRequeueAfter}, nil
+		}
 	}
 
 	controllerutil.RemoveFinalizer(infraPool, infrav2exp.AROMachinePoolFinalizer)
