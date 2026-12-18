@@ -19,13 +19,16 @@ package controllers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	. "github.com/onsi/gomega"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -436,6 +439,15 @@ func TestAROMachinePoolReconciler_ReconcileDelete(t *testing.T) {
 		g := NewWithT(t)
 		c, r, svc := newMPControllerTest(t, mpControllerFixture{deleting: true, clusterDeleting: true, resourceStatuses: pending})
 		svc.pauseErr = reconcile.TerminalError(errors.New(`reconcile policy is "detach-on-delete", set outside of CAPZ`))
+		result, err := reconcileMP(t, r)
+		expectLeftToClusterDeletion(t, g, c, svc, result, err)
+	})
+
+	t.Run("doesn't block the cluster deletion without the node pool CRD", func(t *testing.T) {
+		g := NewWithT(t)
+		c, r, svc := newMPControllerTest(t, mpControllerFixture{deleting: true, clusterDeleting: true, resourceStatuses: pending})
+		svc.pauseErr = fmt.Errorf("failed to pause ASO resources: failed to get resource: %w",
+			&meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: aroHCPGroup, Kind: scope.HcpNodePoolKindName}})
 		result, err := reconcileMP(t, r)
 		expectLeftToClusterDeletion(t, g, c, svc, result, err)
 	})
