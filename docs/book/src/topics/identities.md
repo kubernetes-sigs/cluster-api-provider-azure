@@ -275,6 +275,8 @@ This authentication type is similar to user assigned managed identity authentica
 authentication. As a 1st party Microsoft application, one has access to pull a user assigned managed identity's backing
 certificate information from the MSI data plane. Using this data, a user can authenticate to Azure Cloud.
 
+This identity type authenticates CAPZ only. The ASO credential Secret controller does not support it: for a cluster that uses it, the controller cannot create the `<cluster-name>-aso-secret` Secret, and it returns an error such as `failed to fetch AzureClusterIdentity secret` on every reconcile. Resources that CAPZ manages through Azure Service Operator (ASO) for that cluster get no credentials from CAPZ.
+
 #### Prerequisites
 A JSON file with information from the user assigned managed identity. It should be in this format:
 ```json
@@ -315,12 +317,60 @@ spec:
   type: UserAssignedIdentityCredential
   tenantID: <azure-tenant-id>
   clientID: <client-id-of-user-assigned-identity>
-  userAssignedIdentityCredentialsPath: <path-to-JSON-file-with-mi-certifcate-information>
+  userAssignedIdentityCredentialsPath: /etc/capz/identity-credentials/<file-name>
   userAssignedIdentityCredentialsCloudType: "public"
   allowedNamespaces:
     list:
     - <cluster-namespace>
 ```
+
+#### Allowing the credentials file (`userAssignedIdentityCredentialsPath`)
+
+`userAssignedIdentityCredentialsPath` points to a file on the CAPZ controller manager's filesystem. Because anyone who can create or edit an `AzureClusterIdentity` controls this path, CAPZ only reads it from directories that the operator explicitly allows with the `--identity-credentials-path-allowed-dirs` controller manager flag. This flag is unset by default, which disables the `UserAssignedIdentityCredential` type:
+
+- With the flag unset, the webhook rejects new `UserAssignedIdentityCredential` identities, and the controllers refuse to authenticate with existing ones.
+- The flag follows the same rules as `--identity-cert-path-allowed-dirs` (see [Reading the certificate from a file](#reading-the-certificate-from-a-file-certpath)): absolute directories without `..`, none inside another. In addition, no directory may be the same as, inside, or contain a directory allowed by `--identity-cert-path-allowed-dirs`; the controller manager exits at startup otherwise. Keep credentials files and `certPath` certificates in separate directories.
+- `userAssignedIdentityCredentialsPath` must be an absolute path inside one of the allowed directories, and must not contain `..`. Symlinks under an allowed directory must be relative and stay inside it, as in a Kubernetes Secret volume. The file must be a regular file of at most 1 MiB.
+- CAPZ reads the file through the same checks every time it loads it, including when it reloads a rotated file. It reads the file again at most every 5 minutes, when a token is requested. It switches to the new file once its `not_before` is newer than that of the file in use and has arrived, so a file rotated ahead of time does not replace a credential that is still valid. When such a file is waiting, CAPZ reads it again as soon as its `not_before` arrives, rather than up to 5 minutes later. The file must have a valid `not_before`. If a reload fails, CAPZ keeps using the credential it loaded before.
+- An existing identity whose stored path is not allowed can still be updated (the webhook returns a warning), so that its path can be moved into an allowed directory. The identity type cannot be changed; to use another type, create a new `AzureClusterIdentity`.
+
+To use this identity type, mount the credentials file into the controller manager from a source you control, and allow only that directory. For example, patch the `capz-controller-manager` Deployment:
+
+```yaml
+spec:
+  template:
+    spec:
+      containers:
+      - name: manager
+        args:
+        # ...keep the existing args...
+        - --identity-credentials-path-allowed-dirs=/etc/capz/identity-credentials
+        volumeMounts:
+        - name: identity-credentials
+          mountPath: /etc/capz/identity-credentials
+          readOnly: true
+      volumes:
+      - name: identity-credentials
+        secret:
+          secretName: <secret-with-the-credentials-file>
+```
+
+<aside class="note warning">
+
+<h1> Warning </h1>
+
+Every user who can write an `AzureClusterIdentity` can make CAPZ authenticate with any credentials file in an allowed directory. Only allow directories whose files every such user may use. If the users of different namespaces must not use each other's managed identities, don't mount their credentials files into the same CAPZ controller manager.
+
+</aside>
+
+#### Upgrading identities that use `userAssignedIdentityCredentialsPath`
+
+CAPZ versions with `--identity-credentials-path-allowed-dirs` refuse to authenticate with `UserAssignedIdentityCredential` identities as soon as the controller starts, unless the flag allows their path. Clusters that use such an identity stop reconciling until then. To avoid this:
+
+1. Before upgrading, make sure each credentials file is in a directory that holds only `AzureClusterIdentity` managed identity credentials, and not in a directory allowed by `--identity-cert-path-allowed-dirs`. Update `userAssignedIdentityCredentialsPath` to the absolute path of the file in that directory, without `..`.
+2. Add `--identity-credentials-path-allowed-dirs` in the same rollout that updates the controller manager image: older versions don't recognize the flag and exit at startup. Tools that replace the Deployment from the release manifests on upgrade, such as `clusterctl upgrade`, drop a manual patch; until it is applied again, clusters that use this identity type don't reconcile.
+
+Upgrading does not add ASO support for this identity type. The ASO credential Secret controller still cannot create the ASO Secret for clusters that use it; see [General](#general).
 
 ## Azure Host Identity
 
