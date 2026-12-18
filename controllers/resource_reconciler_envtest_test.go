@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	asoannotations "github.com/Azure/azure-service-operator/v2/pkg/common/annotations"
@@ -176,6 +177,24 @@ var _ = Describe("ResourceReconciler pause and resume", func() {
 
 		Expect(deleteAndRecordPolicy(ctx, c, reconciler, userPolicy)).To(Equal(string(asoannotations.ReconcilePolicySkip)))
 	})
+
+	// The webhooks don't reject duplicate entries: the one setting the skip policy takes precedence, in either order.
+	for _, skipFirst := range []bool{false, true} {
+		It(fmt.Sprintf("keeps a skip policy set by one of duplicate entries of the desired spec when deleting the resource (skip entry first: %t)", skipFirst), func() {
+			userPolicy := map[string]string{asoannotations.ReconcilePolicy: string(asoannotations.ReconcilePolicySkip)}
+			Expect(reconciler(c, userPolicy).Reconcile(ctx)).To(Succeed())
+			Expect(managerOf(get(), `"f:`+asoannotations.ReconcilePolicy+`"`)).To(ConsistOf(resourceFieldManager))
+
+			entries := append(desired(nil), desired(userPolicy)...)
+			if skipFirst {
+				entries = append(desired(userPolicy), desired(nil)...)
+			}
+			policy := recordPolicyOnDelete(c, func(cl client.Client) error {
+				return NewResourceReconciler(cl, entries, owner, &FakeWatcher{}).Delete(ctx)
+			})
+			Expect(policy).To(Equal(string(asoannotations.ReconcilePolicySkip)), "ASO must keep the Azure resource the user asked to skip")
+		})
+	}
 
 	It("keeps a skip policy set by the spec when the owner controller deletes the resource", func() {
 		userPolicy := map[string]string{asoannotations.ReconcilePolicy: string(asoannotations.ReconcilePolicySkip)}

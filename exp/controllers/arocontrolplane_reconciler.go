@@ -128,8 +128,11 @@ func (s *aroControlPlaneService) delete(ctx context.Context) error {
 	defer done()
 
 	// The resource reconciler discovers the owned resources through the recorded kinds, so it runs even when
-	// spec.resources is empty.
-	if err := s.newResourceReconciler(s.scope.ControlPlane, nil).Delete(ctx); err != nil {
+	// spec.resources is empty. The desired resources let it distinguish a skip reconcile policy the user set, which it
+	// keeps, from a pause by an earlier CAPZ version, which it removes so that ASO deletes the resource in Azure.
+	// Without them, it keeps both.
+	desired := controllers.DesiredResourcesForDelete(ctx, s.scope.ControlPlane.Spec.Resources)
+	if err := s.newResourceReconciler(s.scope.ControlPlane, desired).Delete(ctx); err != nil {
 		return fmt.Errorf("failed to delete ASO resources: %w", err)
 	}
 	return nil
