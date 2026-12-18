@@ -33,8 +33,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
+	clusterv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	clusterctlv1 "sigs.k8s.io/cluster-api/cmd/clusterctl/api/v1alpha3"
+	v1beta1conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -264,6 +266,8 @@ func TestAzureClusterReconcilePaused(t *testing.T) {
 		Spec: infrav1.AzureClusterIdentitySpec{
 			Type:     infrav1.ServicePrincipal,
 			TenantID: "fake-tenantid",
+
+			AllowedNamespaces: &infrav1.AllowedNamespaces{},
 		},
 	}
 	fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
@@ -272,6 +276,7 @@ func TestAzureClusterReconcilePaused(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithRuntimeObjects(initObjects...).
+		WithStatusSubresource(&infrav1.AzureCluster{}).
 		Build()
 
 	recorder := record.NewFakeRecorder(1)
@@ -325,7 +330,14 @@ func TestAzureClusterReconcilePaused(t *testing.T) {
 			},
 		},
 	}
+	// A failure left over from when the identity didn't allow the namespace; it does again now.
+	v1beta1conditions.MarkFalse(instance, infrav1.NetworkInfrastructureReadyCondition, infrav1.NamespaceNotAllowedByIdentity, clusterv1beta1.ConditionSeverityError, "")
+	v1beta1conditions.SetSummary(instance)
+	conditions := instance.Status.Conditions
 	g.Expect(c.Create(ctx, instance)).To(Succeed())
+	instance.Status.Conditions = conditions
+	g.Expect(c.Status().Update(ctx, instance)).To(Succeed())
+	g.Expect(v1beta1conditions.GetReason(instance, infrav1.NetworkInfrastructureReadyCondition)).To(Equal(infrav1.NamespaceNotAllowedByIdentity))
 
 	rg := &asoresourcesv1.ResourceGroup{
 		ObjectMeta: metav1.ObjectMeta{
@@ -357,6 +369,9 @@ func TestAzureClusterReconcilePaused(t *testing.T) {
 
 	g.Expect(c.Get(ctx, client.ObjectKeyFromObject(instance), instance)).To(Succeed())
 	g.Expect(instance.GetAnnotations()).NotTo(HaveKey(clusterctlv1.BlockMoveAnnotation))
+	// Paused or not, a cluster whose identity can be used again doesn't keep reporting the failure.
+	g.Expect(v1beta1conditions.GetReason(instance, infrav1.NetworkInfrastructureReadyCondition)).NotTo(Equal(infrav1.NamespaceNotAllowedByIdentity))
+	g.Expect(v1beta1conditions.GetReason(instance, clusterv1beta1.ReadyCondition)).NotTo(Equal(infrav1.NamespaceNotAllowedByIdentity))
 }
 
 func TestAzureClusterReconcileDelete(t *testing.T) {
@@ -480,6 +495,8 @@ func getClusterReconcileInputs(tc TestClusterReconcileInput) (*AzureClusterRecon
 		Spec: infrav1.AzureClusterIdentitySpec{
 			Type:     infrav1.ServicePrincipal,
 			TenantID: "fake-tenantid",
+
+			AllowedNamespaces: &infrav1.AllowedNamespaces{},
 		},
 	}
 	fakeSecret := &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}

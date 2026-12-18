@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/go-logr/logr"
 	"github.com/pkg/errors"
@@ -609,15 +610,16 @@ func clusterIdentityFinalizer(prefix, clusterNamespace, clusterName string) stri
 func EnsureClusterIdentity(ctx context.Context, c client.Client, object v1beta1conditions.Setter, identityRef *corev1.ObjectReference, finalizerPrefix string) error {
 	name := object.GetName()
 	namespace := object.GetNamespace()
-	identity, err := GetClusterIdentityFromRef(ctx, c, namespace, identityRef)
+	// GetAllowedClusterIdentity tells a denial apart from a failure to decide, such as a failed Namespace
+	// read, so only an actual denial is reported as NamespaceNotAllowedByIdentity.
+	identity, err := scope.GetAllowedClusterIdentity(ctx, c, identityRef, namespace)
 	if err != nil {
+		if errors.Is(err, scope.ErrNamespaceNotAllowedByIdentity) {
+			v1beta1conditions.MarkFalse(object, infrav1.NetworkInfrastructureReadyCondition, infrav1.NamespaceNotAllowedByIdentity, clusterv1beta1.ConditionSeverityError, "")
+		}
 		return err
 	}
-
-	if !scope.IsClusterNamespaceAllowed(ctx, c, identity.Spec.AllowedNamespaces, namespace) {
-		v1beta1conditions.MarkFalse(object, infrav1.NetworkInfrastructureReadyCondition, infrav1.NamespaceNotAllowedByIdentity, clusterv1beta1.ConditionSeverityError, "")
-		return errors.New("AzureClusterIdentity list of allowed namespaces doesn't include current cluster namespace")
-	}
+	clearNamespaceNotAllowedByIdentity(object)
 
 	// Remove deprecated finalizer if it exists, Register the finalizer immediately to avoid orphaning Azure resources on delete.
 	needsPatch := controllerutil.RemoveFinalizer(identity, deprecatedClusterIdentityFinalizer(finalizerPrefix, namespace, name))
@@ -632,6 +634,60 @@ func EnsureClusterIdentity(ctx context.Context, c client.Client, object v1beta1c
 	}
 
 	return nil
+}
+
+// azureClusterIdentityNotFoundReason is the condition and event reason used when the referenced
+// AzureClusterIdentity doesn't exist.
+const azureClusterIdentityNotFoundReason = "AzureClusterIdentityNotFound"
+
+// identityFailureReasons are the condition reasons that markNamespaceNotAllowedByIdentity sets.
+var identityFailureReasons = []string{infrav1.NamespaceNotAllowedByIdentity, azureClusterIdentityNotFoundReason}
+
+// markNamespaceNotAllowedByIdentity persists a NetworkInfrastructureReady=False condition on object when
+// err shows that the referenced AzureClusterIdentity can't be used: it doesn't allow the object's namespace
+// (reason NamespaceNotAllowedByIdentity) or it doesn't exist (reason AzureClusterIdentityNotFound). Scope
+// creation fails in those cases, so no scope exists to patch the object on exit and the condition is
+// patched here instead.
+func markNamespaceNotAllowedByIdentity(ctx context.Context, c client.Client, object v1beta1conditions.Setter, err error) {
+	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.markNamespaceNotAllowedByIdentity")
+	defer done()
+
+	var reason string
+	switch {
+	case errors.Is(err, scope.ErrNamespaceNotAllowedByIdentity):
+		reason = infrav1.NamespaceNotAllowedByIdentity
+	case errors.Is(err, scope.ErrAzureClusterIdentityNotFound):
+		reason = azureClusterIdentityNotFoundReason
+	default:
+		return
+	}
+	helper, patchErr := v1beta1patch.NewHelper(object, c)
+	if patchErr != nil {
+		log.Error(patchErr, "failed to init patch helper")
+		return
+	}
+	v1beta1conditions.MarkFalse(object, infrav1.NetworkInfrastructureReadyCondition, reason, clusterv1beta1.ConditionSeverityError, "")
+	// Recompute Ready the way the scope does when it patches, so it doesn't stay True.
+	v1beta1conditions.SetSummary(object)
+	if patchErr := helper.Patch(ctx, object); patchErr != nil {
+		log.Error(patchErr, "failed to patch NamespaceNotAllowedByIdentity condition")
+	}
+}
+
+// clearNamespaceNotAllowedByIdentity removes the failure markNamespaceNotAllowedByIdentity set, once the
+// identity exists and allows the object's namespace again. Controllers call it as soon as scope creation
+// succeeds, including when the cluster is paused, and the scope patches the object on exit. The
+// AzureCluster controller sets NetworkInfrastructureReady again later in a normal reconcile; the
+// AzureManagedControlPlane controller doesn't otherwise use the condition, so without this its Ready
+// summary would stay False after access is restored. A Ready condition summarized from that failure is
+// removed too: SetSummary leaves Ready alone when no other conditions remain, so it would otherwise stay
+// False.
+func clearNamespaceNotAllowedByIdentity(object v1beta1conditions.Setter) {
+	for _, t := range []clusterv1beta1.ConditionType{infrav1.NetworkInfrastructureReadyCondition, clusterv1beta1.ReadyCondition} {
+		if c := v1beta1conditions.Get(object, t); c != nil && slices.Contains(identityFailureReasons, c.Reason) {
+			v1beta1conditions.Delete(object, t)
+		}
+	}
 }
 
 // RemoveClusterIdentityFinalizer removes the finalizer on an AzureClusterIdentity.
