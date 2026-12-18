@@ -368,7 +368,7 @@ func InstallHelmChart(ctx context.Context, clusterProxy framework.ClusterProxy, 
 	By(fmt.Sprintf("Installing Helm chart %s/%s as release %s using kubeconfig %s", repoName, chartName, releaseName, kubeconfigPath))
 
 	// Add the Helm repo
-	repoAddCmd := exec.CommandContext(ctx, "helm", "repo", "add", repoName, repoURL)
+	repoAddCmd := exec.CommandContext(ctx, "helm", "repo", "add", repoName, repoURL) // #nosec G204 -- Repository arguments come from the e2e test definition.
 	repoAddCmd.Env = append(repoAddCmd.Environ(), fmt.Sprintf("KUBECONFIG=%s", kubeconfigPath))
 	output, err := repoAddCmd.CombinedOutput()
 	Logf("helm repo add output: %s", string(output))

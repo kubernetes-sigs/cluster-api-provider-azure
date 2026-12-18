@@ -713,7 +713,7 @@ func newSSHConfig() (*ssh.ClientConfig, error) {
 	if keyfile == "" {
 		keyfile = ".sshkey"
 	}
-	if _, err := os.Stat(keyfile); os.IsNotExist(err) {
+	if _, err := os.Stat(keyfile); os.IsNotExist(err) { // #nosec G703 -- The test runner selects its SSH key path through the environment.
 		if !filepath.IsAbs(keyfile) {
 			// current working directory may be test/e2e, so look in the project root
 			keyfile = filepath.Join("..", "..", keyfile)
@@ -735,7 +735,7 @@ func newSSHConfig() (*ssh.ClientConfig, error) {
 
 // publicKeyFile parses and returns the public key from the specified private key file.
 func publicKeyFile(file string) (ssh.AuthMethod, error) {
-	buffer, err := os.ReadFile(file)
+	buffer, err := os.ReadFile(file) // #nosec G703 -- The caller supplies the test runner's SSH key path.
 	if err != nil {
 		return nil, err
 	}
