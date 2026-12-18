@@ -221,7 +221,7 @@ func TestAzureManagedMachinePoolReconcile(t *testing.T) {
 						AllowedNamespaces: &infrav1.AllowedNamespaces{},
 					},
 				}
-				fakeSecret  = &corev1.Secret{Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
+				fakeSecret  = &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}, Data: map[string][]byte{"clientSecret": []byte("fooSecret")}}
 				initObjects = []runtime.Object{fakeIdentity, fakeSecret}
 				scheme      = func() *runtime.Scheme {
 					s := runtime.NewScheme()
