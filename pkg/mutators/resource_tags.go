@@ -19,89 +19,140 @@ package mutators
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	asoredhatopenshiftv2026 "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview"
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-azure/azure/scope"
 	"sigs.k8s.io/cluster-api-provider-azure/util/tele"
 )
 
+// The createdBy and createdAt keys are unprefixed because ARO-HCP SRE runbooks and leak tracking look them up by
+// these names.
 const (
 	tagCreatedBy = "createdBy"
 	tagCreatedAt = "createdAt"
 
 	tagCreatedByValue = "cluster-api-provider-azure"
+
+	// maxAzureResourceTags is the number of tags Azure allows on a resource.
+	maxAzureResourceTags = 50
 )
 
-// SetResourceTags sets default CAPZ tags on HcpOpenShiftCluster and HcpOpenShiftClustersNodePool resources.
-// Default tags are only added if not already present, so user-defined tags take precedence.
-// The createdAt timestamp uses the owning CAPI object's creation time to remain stable across reconciliations.
-func SetResourceTags(clusterName string, createdAt time.Time) ResourcesMutator {
+// resourceTag is a tag key and value.
+type resourceTag struct {
+	key, value string
+}
+
+// SetHcpOpenShiftResourceTags sets default CAPZ tags on HcpOpenShiftCluster and HcpOpenShiftClustersNodePool
+// resources, matched by API group and kind in any API version:
+//   - the ownership tag sigs.k8s.io_cluster-api-provider-azure_cluster_<clusterName>: owned,
+//   - createdBy: cluster-api-provider-azure,
+//   - createdAt: createdAt as a UTC RFC3339 timestamp.
+//
+// createdAt is the creation time of the AROControlPlane or AROMachinePool, not of the Azure resource. It's stable
+// across reconciliations of the same object, but recreating the object, e.g. by clusterctl move, changes it.
+//
+// A default is only added if the resource doesn't have a tag with the same key, compared case-insensitively as Azure
+// does, so the tags the user sets in spec.tags take precedence. The user's tags are always kept, and the defaults are
+// added in the order above only while the resource has fewer tags than Azure allows. The ownership tag is skipped for
+// an empty cluster name, and createdAt for a zero time.
+func SetHcpOpenShiftResourceTags(clusterName string, createdAt time.Time) ResourcesMutator {
 	return func(ctx context.Context, us []*unstructured.Unstructured) error {
-		_, log, done := tele.StartSpanWithLogger(ctx, "mutators.SetResourceTags")
+		_, log, done := tele.StartSpanWithLogger(ctx, "mutators.SetHcpOpenShiftResourceTags")
 		defer done()
 
-		for i, u := range us {
-			if u.GroupVersionKind().Group != asoredhatopenshiftv2026.GroupVersion.Group {
-				continue
-			}
-			kind := u.GroupVersionKind().Kind
-			if kind != scope.HcpClusterKindName && kind != scope.HcpNodePoolKindName {
-				continue
-			}
+		var defaults []resourceTag
+		if clusterName != "" {
+			defaults = append(defaults, resourceTag{infrav1.ClusterTagKey(clusterName), string(infrav1.ResourceLifecycleOwned)})
+		}
+		defaults = append(defaults, resourceTag{tagCreatedBy, tagCreatedByValue})
+		if !createdAt.IsZero() {
+			defaults = append(defaults, resourceTag{tagCreatedAt, createdAt.UTC().Format(time.RFC3339)})
+		}
 
-			resourcePath := fmt.Sprintf("spec.resources[%d]", i)
-			if err := setDefaultTags(u, clusterName, createdAt, resourcePath, log); err != nil {
+		for i, u := range us {
+			gk := u.GroupVersionKind().GroupKind()
+			if gk.Group != asoredhatopenshiftv2026.GroupVersion.Group || (gk.Kind != scope.HcpClusterKindName && gk.Kind != scope.HcpNodePoolKindName) {
+				continue
+			}
+			if err := setDefaultTags(u, defaults, fmt.Sprintf("spec.resources[%d]", i), log); err != nil {
 				return err
 			}
 		}
-
 		return nil
 	}
 }
 
-func setDefaultTags(resource *unstructured.Unstructured, clusterName string, createdAt time.Time, resourcePath string, log logr.Logger) error {
+func setDefaultTags(resource *unstructured.Unstructured, defaults []resourceTag, resourcePath string, log logr.Logger) error {
 	tagsPath := []string{"spec", "tags"}
+	tagsLocation := resourcePath + "." + strings.Join(tagsPath, ".")
 
-	existingTags, _, err := unstructured.NestedStringMap(resource.UnstructuredContent(), tagsPath...)
+	tags, err := stringTags(resource, tagsPath, tagsLocation)
 	if err != nil {
 		return err
 	}
-	if existingTags == nil {
-		existingTags = make(map[string]string)
-	}
-
-	defaultTags := map[string]string{
-		tagCreatedBy:                       tagCreatedByValue,
-		tagCreatedAt:                       createdAt.UTC().Format(time.RFC3339),
-		infrav1.ClusterTagKey(clusterName): string(infrav1.ResourceLifecycleOwned),
-	}
 
 	mutated := false
-	for key, val := range defaultTags {
-		if _, exists := existingTags[key]; !exists {
-			existingTags[key] = val
-			logMutation(log, mutation{
-				location: resourcePath + ".spec.tags." + key,
-				val:      val,
-				reason:   "because CAPZ default tags should be present on managed resources",
-			})
-			mutated = true
+	for _, tag := range defaults {
+		if hasTag(tags, tag.key) {
+			continue
 		}
+		if len(tags) >= maxAzureResourceTags {
+			log.V(4).Info("not setting a default tag, the resource has as many tags as Azure allows",
+				"location", tagsLocation+"."+tag.key, "maxTags", maxAzureResourceTags)
+			continue
+		}
+		tags[tag.key] = tag.value
+		logMutation(log, mutation{
+			location: tagsLocation + "." + tag.key,
+			val:      tag.value,
+			reason:   "because CAPZ default tags should be present on managed resources",
+		})
+		mutated = true
 	}
-
 	if !mutated {
 		return nil
 	}
+	return unstructured.SetNestedStringMap(resource.UnstructuredContent(), tags, tagsPath...)
+}
 
-	tagsInterface := make(map[string]interface{}, len(existingTags))
-	for k, v := range existingTags {
-		tagsInterface[k] = v
+// stringTags returns the tags of the resource, an empty map if spec.tags is omitted or null. Tags that aren't a map of
+// strings need a spec change, so they're a terminal error.
+func stringTags(resource *unstructured.Unstructured, tagsPath []string, tagsLocation string) (map[string]string, error) {
+	raw, found, err := unstructured.NestedFieldNoCopy(resource.UnstructuredContent(), tagsPath...)
+	if err != nil {
+		return nil, reconcile.TerminalError(fmt.Errorf("invalid %s: %w", tagsLocation, err))
 	}
+	tags := map[string]string{}
+	if !found || raw == nil {
+		return tags, nil
+	}
+	rawTags, ok := raw.(map[string]interface{})
+	if !ok {
+		return nil, reconcile.TerminalError(fmt.Errorf("invalid %s: expected a map of strings, got %T", tagsLocation, raw))
+	}
+	for key, val := range rawTags {
+		s, ok := val.(string)
+		if !ok {
+			return nil, reconcile.TerminalError(fmt.Errorf("invalid %s.%s: expected a string, got %T", tagsLocation, key, val))
+		}
+		tags[key] = s
+	}
+	return tags, nil
+}
 
-	return unstructured.SetNestedField(resource.UnstructuredContent(), tagsInterface, tagsPath...)
+// hasTag returns whether tags has the key, compared case-insensitively as Azure compares tag names.
+func hasTag(tags map[string]string, key string) bool {
+	for k := range tags {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
 }
