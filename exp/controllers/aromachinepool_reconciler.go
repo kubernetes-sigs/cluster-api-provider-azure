@@ -132,10 +132,13 @@ func (s *aroMachinePoolService) Reconcile(ctx context.Context, controlPlane *cpl
 	}
 
 	resources, err := mutators.ApplyMutators(ctx, machinePool.Spec.Resources,
+		// The tags are set first: SetHcpOpenShiftNodePoolDefaults changes the MachinePool, which the controller
+		// persists even when a later mutator rejects the node pool.
+		mutators.SetHcpOpenShiftResourceTags(s.scope.Cluster.Name, s.scope.InfraMachinePool.CreationTimestamp.Time),
 		mutators.SetHcpOpenShiftNodePoolDefaults(hcpCluster.GetName(), s.scope.MachinePool),
 	)
 	if err != nil {
-		if errors.As(err, &mutators.Incompatible{}) {
+		if errors.As(err, &mutators.Incompatible{}) || errors.Is(err, reconcile.TerminalError(nil)) {
 			setMachinePoolNotReady(machinePool, invalidResourcesReason, err.Error())
 		}
 		return 0, fmt.Errorf("failed to apply mutators: %w", err)
