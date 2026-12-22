@@ -18,6 +18,10 @@ package aso
 
 import "fmt"
 
+// PrepareForMoveAnnotation asks CAPZ to remove the paused owner's generated
+// credential Secret before clusterctl discovers objects to move.
+const PrepareForMoveAnnotation = "sigs.k8s.io/cluster-api-provider-azure-prepare-for-move"
+
 // GetASOSecretName formats the name of the ASO Secret created by the capz controller.
 func GetASOSecretName(clusterOwner string) string {
 	return fmt.Sprintf("%s-aso-secret", clusterOwner)

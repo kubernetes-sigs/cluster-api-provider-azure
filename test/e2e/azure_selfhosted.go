@@ -30,6 +30,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	clusterctlv1 "sigs.k8s.io/cluster-api/cmd/clusterctl/api/v1alpha3"
@@ -37,9 +38,11 @@ import (
 	"sigs.k8s.io/cluster-api/test/framework"
 	"sigs.k8s.io/cluster-api/test/framework/clusterctl"
 	"sigs.k8s.io/cluster-api/util"
+	"sigs.k8s.io/cluster-api/util/annotations"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
+	"sigs.k8s.io/cluster-api-provider-azure/util/aso"
 )
 
 // SelfHostedSpecInput is the input for SelfHostedSpec.
@@ -140,6 +143,7 @@ func SelfHostedSpec(ctx context.Context, inputGetter func() SelfHostedSpecInput)
 			return selfHostedClusterProxy.GetClient().Get(ctx, client.ObjectKey{Name: kubesystem}, ns)
 		}, "5s", "100ms").Should(Succeed(), "Failed to assert self-hosted API server stability")
 
+		prepareAzureClusterForMove(ctx, input.BootstrapClusterProxy.GetClient(), cluster)
 		By("Moving the cluster to self hosted")
 		clusterctl.Move(ctx, clusterctl.MoveInput{
 			LogFolder:            filepath.Join(input.ArtifactFolder, "clusters", "bootstrap"),
@@ -183,6 +187,7 @@ func SelfHostedSpec(ctx context.Context, inputGetter func() SelfHostedSpecInput)
 		})
 		Expect(err).NotTo(HaveOccurred())
 
+		resumeAzureClusterAfterMove(ctx, selfHostedClusterProxy.GetClient(), cluster)
 		Log("Waiting for the cluster to be reconciled after moving to self hosted")
 		selfHostedCluster = framework.DiscoveryAndWaitForCluster(ctx, framework.DiscoveryAndWaitForClusterInput{
 			Getter:    selfHostedClusterProxy.GetClient(),
@@ -228,6 +233,7 @@ func SelfHostedSpec(ctx context.Context, inputGetter func() SelfHostedSpecInput)
 				return selfHostedClusterProxy.GetClient().Get(ctx, client.ObjectKey{Name: kubesystem}, ns)
 			}, "5s", "100ms").Should(Succeed(), "Failed to assert self-hosted API server stability")
 
+			prepareAzureClusterForMove(ctx, selfHostedClusterProxy.GetClient(), selfHostedCluster)
 			By("Moving the cluster back to bootstrap")
 			clusterctl.Move(ctx, clusterctl.MoveInput{
 				LogFolder:            filepath.Join(input.ArtifactFolder, "clusters", clusterResources.Cluster.Name),
@@ -262,6 +268,7 @@ func SelfHostedSpec(ctx context.Context, inputGetter func() SelfHostedSpecInput)
 			})
 			Expect(err).NotTo(HaveOccurred())
 
+			resumeAzureClusterAfterMove(ctx, input.BootstrapClusterProxy.GetClient(), selfHostedCluster)
 			Log("Waiting for the cluster to be reconciled after moving back to booststrap")
 			clusterResources.Cluster = framework.DiscoveryAndWaitForCluster(ctx, framework.DiscoveryAndWaitForClusterInput{
 				Getter:    input.BootstrapClusterProxy.GetClient(),
@@ -287,4 +294,47 @@ func SelfHostedSpec(ctx context.Context, inputGetter func() SelfHostedSpecInput)
 		// Dumps all the resources in the spec namespace, then cleanups the cluster object and the spec namespace itself.
 		dumpSpecResourcesAndCleanup(ctx, cleanInput)
 	})
+}
+
+func prepareAzureClusterForMove(ctx context.Context, c client.Client, cluster *clusterv1.Cluster) {
+	By("Pausing the AzureCluster and waiting for CAPZ to withdraw its ASO credential before discovery")
+	owner, err := getAzureCluster(ctx, c, cluster.Namespace, cluster.Spec.InfrastructureRef.Name)
+	Expect(err).NotTo(HaveOccurred())
+	key := client.ObjectKey{Namespace: cluster.Namespace, Name: aso.GetASOSecretName(cluster.Name)}
+	secret := &corev1.Secret{}
+	Expect(c.Get(ctx, key, secret)).To(Succeed())
+	Expect(metav1.IsControlledBy(secret, owner)).To(BeTrue())
+
+	before := owner.DeepCopy()
+	annotations.AddAnnotations(owner, map[string]string{
+		clusterv1.PausedAnnotation:   "",
+		aso.PrepareForMoveAnnotation: "true",
+	})
+	Expect(c.Patch(ctx, owner, client.MergeFrom(before))).To(Succeed())
+	Eventually(func(g Gomega) {
+		current, err := getAzureCluster(ctx, c, cluster.Namespace, owner.Name)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(current.Annotations).NotTo(HaveKey(clusterctlv1.BlockMoveAnnotation))
+		err = c.Get(ctx, key, &corev1.Secret{})
+		g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected %s to be absent, got %v", key, err)
+	}, "3m", "2s").Should(Succeed())
+}
+
+func resumeAzureClusterAfterMove(ctx context.Context, c client.Client, cluster *clusterv1.Cluster) {
+	By("Resuming the AzureCluster and waiting for a locally issued ASO credential")
+	owner, err := getAzureCluster(ctx, c, cluster.Namespace, cluster.Spec.InfrastructureRef.Name)
+	Expect(err).NotTo(HaveOccurred())
+	key := client.ObjectKey{Namespace: cluster.Namespace, Name: aso.GetASOSecretName(cluster.Name)}
+	err = c.Get(ctx, key, &corev1.Secret{})
+	Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected %s not to be moved, got %v", key, err)
+
+	before := owner.DeepCopy()
+	delete(owner.Annotations, clusterv1.PausedAnnotation)
+	delete(owner.Annotations, aso.PrepareForMoveAnnotation)
+	Expect(c.Patch(ctx, owner, client.MergeFrom(before))).To(Succeed())
+	Eventually(func(g Gomega) {
+		secret := &corev1.Secret{}
+		g.Expect(c.Get(ctx, key, secret)).To(Succeed())
+		g.Expect(metav1.IsControlledBy(secret, owner)).To(BeTrue())
+	}, "3m", "2s").Should(Succeed())
 }
