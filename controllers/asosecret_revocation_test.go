@@ -33,6 +33,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	clusterctlv1 "sigs.k8s.io/cluster-api/cmd/clusterctl/api/v1alpha3"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -41,6 +42,7 @@ import (
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-azure/azure"
 	"sigs.k8s.io/cluster-api-provider-azure/azure/scope"
+	"sigs.k8s.io/cluster-api-provider-azure/util/aso"
 )
 
 func TestASOSecretRevocation(t *testing.T) {
@@ -115,6 +117,51 @@ func TestASOSecretRevocation(t *testing.T) {
 		g.Expect(s).NotTo(BeNil())
 		g.Expect(s.Annotations).To(HaveKeyWithValue(asoSecretIdentityAnnotation, identityNS+"/current"))
 	})
+
+	for kind, owner := range map[string]client.Object{
+		infrav1.AzureClusterKind: azureClusterWithRef("current"),
+		infrav1.AzureManagedControlPlaneKind: getASOAzureManagedControlPlane(func(cp *infrav1.AzureManagedControlPlane) {
+			cp.Spec.SubscriptionID = "123"
+			cp.Spec.IdentityRef = &corev1.ObjectReference{Name: "current", Namespace: identityNS}
+		}),
+	} {
+		t.Run(kind+"/prepare for clusterctl move", func(t *testing.T) {
+			g := NewWithT(t)
+			owner.SetUID("source-owner")
+			issuer := identity("current", allowed)
+			issuer.UID = "source-identity"
+			reconcile := func(secrets ...client.Object) *corev1.Secret {
+				objs := append([]client.Object{owner, issuer, identitySecret, getASOCluster()}, secrets...)
+				res := run(t, owner, interceptor.Funcs{}, "", objs...)
+				g.Expect(res.err).NotTo(HaveOccurred())
+				return getSecret(t, res.client, "my-cluster-aso-secret")
+			}
+
+			owner.SetAnnotations(map[string]string{aso.PrepareForMoveAnnotation: "true"})
+			issued := reconcile()
+			g.Expect(issued).NotTo(BeNil(), "the request alone must not interrupt issuance")
+			owner.SetAnnotations(map[string]string{clusterv1.PausedAnnotation: ""})
+			g.Expect(reconcile(issued)).NotTo(BeNil(), "ordinary pause retains authorized credentials")
+			owner.GetAnnotations()[aso.PrepareForMoveAnnotation] = "true"
+			owner.GetAnnotations()[clusterctlv1.BlockMoveAnnotation] = "true"
+			g.Expect(reconcile(issued)).NotTo(BeNil(), "wait for the owner to finish pausing")
+			delete(owner.GetAnnotations(), clusterctlv1.BlockMoveAnnotation)
+			g.Expect(reconcile(issued)).To(BeNil())
+			g.Expect(reconcile()).To(BeNil(), "do not reissue before discovery")
+
+			userSecret := issued.DeepCopy()
+			userSecret.OwnerReferences = nil
+			g.Expect(reconcile(userSecret)).NotTo(BeNil(), "leave user-managed credentials alone")
+
+			owner.SetAnnotations(nil)
+			owner.SetUID("destination-owner")
+			issuer.UID = "destination-identity"
+			reissued := reconcile()
+			g.Expect(reissued).NotTo(BeNil())
+			g.Expect(metav1.IsControlledBy(reissued, owner)).To(BeTrue())
+			g.Expect(reissued.Annotations).To(HaveKeyWithValue(asoSecretIdentityUIDAnnotation, string(issuer.UID)))
+		})
+	}
 
 	t.Run("a deleted identity revokes the Secret it issued", func(t *testing.T) {
 		g := NewWithT(t)
