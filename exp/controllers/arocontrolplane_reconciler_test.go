@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	asoredhatopenshiftv2026 "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview"
 	asoannotations "github.com/Azure/azure-service-operator/v2/pkg/common/annotations"
@@ -42,6 +43,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-azure/azure/scope"
 	cplane "sigs.k8s.io/cluster-api-provider-azure/exp/api/controlplane/v1beta2"
 	infrav1beta2 "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta2"
@@ -459,6 +461,37 @@ func TestAROControlPlaneService_Reconcile(t *testing.T) {
 		g.Expect(service.Reconcile(t.Context())).To(MatchError(ContainSubstring("failed to reconcile kubeconfig")))
 		g.Expect(service.kubeconfigReady).To(BeFalse())
 	})
+}
+
+func TestAROControlPlaneService_ResourceTags(t *testing.T) {
+	g := NewWithT(t)
+	// The HcpOpenShiftCluster has a different name than the CAPI Cluster, and the AROControlPlane and the Cluster are
+	// created at different times.
+	aroScope, _ := aroControlPlaneTest{resources: []runtime.RawExtension{{Raw: []byte(`{
+		"apiVersion": "` + testAROAPIVersion + `",
+		"kind": "HcpOpenShiftCluster",
+		"metadata": {"name": "` + testHcpClusterName + `"},
+		"spec": {"location": "eastus", "properties": {"version": {"id": "4.21"}}, "tags": {"team": "sre"}}
+	}`)}}}.scope(t)
+	createdAt := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
+	aroScope.ControlPlane.CreationTimestamp = metav1.NewTime(createdAt)
+	aroScope.Cluster.CreationTimestamp = metav1.NewTime(createdAt.Add(-time.Hour))
+	mock := &mockResourceReconciler{}
+	service := newTestAROControlPlaneService(aroScope, mock)
+
+	for i := range 2 {
+		g.Expect(service.Reconcile(t.Context())).To(Succeed())
+		hcpCluster := findResource(mock.resources, scope.HcpClusterKindName)
+		g.Expect(hcpCluster).NotTo(BeNil())
+		tags, _, err := unstructured.NestedStringMap(hcpCluster.Object, "spec", "tags")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(tags).To(Equal(map[string]string{
+			"team": "sre",
+			infrav1.ClusterTagKey(aroScope.Cluster.Name): string(infrav1.ResourceLifecycleOwned),
+			"createdBy": "cluster-api-provider-azure",
+			"createdAt": "2026-07-30T12:00:00Z",
+		}), "reconciliation %d", i+1)
+	}
 }
 
 func TestAROControlPlaneService_HcpOpenShiftClusterStatus(t *testing.T) {
