@@ -37,10 +37,11 @@ import (
 // TestARMClientOptions tests the `ARMClientOptions()` factory function.
 func TestARMClientOptions(t *testing.T) {
 	tests := []struct {
-		name          string
-		cloudName     string
-		expectedCloud cloud.Configuration
-		expectError   bool
+		name               string
+		cloudName          string
+		expectedCloud      cloud.Configuration
+		expectedAPIVersion string
+		expectError        bool
 	}{
 		{
 			name:          "should return default client options if cloudName is empty",
@@ -68,6 +69,12 @@ func TestARMClientOptions(t *testing.T) {
 			expectedCloud: cloud.Configuration{},
 		},
 		{
+			name:               "should set the Azure Stack Hub API version",
+			cloudName:          AzureStackCloudName,
+			expectedCloud:      cloud.Configuration{},
+			expectedAPIVersion: "2020-06-01",
+		},
+		{
 			name:        "should return error if cloudName is unrecognized",
 			cloudName:   "AzureUnrecognizedCloud",
 			expectError: true,
@@ -85,6 +92,7 @@ func TestARMClientOptions(t *testing.T) {
 			}
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(opts.Cloud).To(Equal(tc.expectedCloud))
+			g.Expect(opts.APIVersion).To(Equal(tc.expectedAPIVersion))
 			g.Expect(opts.Retry.MaxRetries).To(BeNumerically("==", -1))
 			g.Expect(opts.PerCallPolicies).To(HaveLen(2))
 		})
@@ -106,12 +114,13 @@ func TestARMClientOptionsForAuth(t *testing.T) {
 		},
 	}
 	tests := []struct {
-		name          string
-		cloudName     string
-		cloudConfig   cloud.Configuration
-		nilAuthorizer bool
-		expectedCloud cloud.Configuration
-		expectError   bool
+		name               string
+		cloudName          string
+		cloudConfig        cloud.Configuration
+		nilAuthorizer      bool
+		expectedCloud      cloud.Configuration
+		expectedAPIVersion string
+		expectError        bool
 	}{
 		{
 			name:          "nil authorizer returns an error",
@@ -129,6 +138,13 @@ func TestARMClientOptionsForAuth(t *testing.T) {
 			cloudName:     USSecCloudName,
 			cloudConfig:   ussecConfig,
 			expectedCloud: ussecConfig,
+		},
+		{
+			name:               "Azure Stack Hub uses the Authorizer's resolved configuration",
+			cloudName:          AzureStackCloudName,
+			cloudConfig:        ussecConfig,
+			expectedCloud:      ussecConfig,
+			expectedAPIVersion: "2020-06-01",
 		},
 		{
 			name:        "unrecognized cloud returns an error",
@@ -160,6 +176,7 @@ func TestARMClientOptionsForAuth(t *testing.T) {
 			}
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(opts.Cloud).To(Equal(tc.expectedCloud))
+			g.Expect(opts.APIVersion).To(Equal(tc.expectedAPIVersion))
 		})
 	}
 }

@@ -115,12 +115,12 @@ type MachineCache struct {
 	BootstrapData      string
 	VMImage            *infrav1.Image
 	VMSKU              resourceskus.SKU
-	availabilitySetSKU resourceskus.SKU
+	availabilitySetSKU *resourceskus.SKU
 }
 
 // InitMachineCache sets cached information about the machine to be used in the scope.
 func (m *MachineScope) InitMachineCache(ctx context.Context) error {
-	ctx, _, done := tele.StartSpanWithLogger(ctx, "azure.MachineScope.InitMachineCache")
+	ctx, log, done := tele.StartSpanWithLogger(ctx, "azure.MachineScope.InitMachineCache")
 	defer done()
 
 	if m.cache == nil {
@@ -151,9 +151,14 @@ func (m *MachineScope) InitMachineCache(ctx context.Context) error {
 			return errors.Wrapf(err, "failed to get VM SKU %s in compute api", m.AzureMachine.Spec.VMSize)
 		}
 
-		m.cache.availabilitySetSKU, err = skuCache.Get(ctx, string(armcompute.AvailabilitySetSKUTypesAligned), resourceskus.AvailabilitySets)
-		if err != nil {
+		availabilitySetSKU, err := skuCache.Get(ctx, string(armcompute.AvailabilitySetSKUTypesAligned), resourceskus.AvailabilitySets)
+		if err != nil && !strings.EqualFold(m.CloudEnvironment(), azure.AzureStackCloudName) {
 			return errors.Wrapf(err, "failed to get availability set SKU %s in compute api", string(armcompute.AvailabilitySetSKUTypesAligned))
+		}
+		if err != nil {
+			log.Info("Availability set SKU is unavailable on Azure Stack Hub; using the default fault domain count", "error", err)
+		} else {
+			m.cache.availabilitySetSKU = &availabilitySetSKU
 		}
 	}
 
@@ -500,16 +505,17 @@ func (m *MachineScope) AvailabilitySetSpec() azure.ResourceSpecGetter {
 	}
 
 	spec := &availabilitysets.AvailabilitySetSpec{
-		Name:           availabilitySetName,
-		ResourceGroup:  m.NodeResourceGroup(),
-		ClusterName:    m.ClusterName(),
-		Location:       m.Location(),
-		SKU:            nil,
-		AdditionalTags: m.AdditionalTags(),
+		Name:             availabilitySetName,
+		ResourceGroup:    m.NodeResourceGroup(),
+		ClusterName:      m.ClusterName(),
+		Location:         m.Location(),
+		CloudEnvironment: m.CloudEnvironment(),
+		SKU:              nil,
+		AdditionalTags:   m.AdditionalTags(),
 	}
 
 	if m.cache != nil {
-		spec.SKU = &m.cache.availabilitySetSKU
+		spec.SKU = m.cache.availabilitySetSKU
 	}
 
 	return spec

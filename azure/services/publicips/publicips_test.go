@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v4"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 	. "github.com/onsi/gomega"
 	"go.uber.org/mock/gomock"
@@ -307,6 +308,7 @@ func TestDeletePublicIP(t *testing.T) {
 			tagsGetterMock := mock_async.NewMockTagsGetter(mockCtrl)
 			reconcilerMock := mock_async.NewMockReconciler(mockCtrl)
 
+			scopeMock.EXPECT().CloudEnvironment().Return(azure.PublicCloudName).AnyTimes()
 			tc.expect(scopeMock.EXPECT(), tagsGetterMock.EXPECT(), reconcilerMock.EXPECT())
 
 			s := &Service{
@@ -322,6 +324,112 @@ func TestDeletePublicIP(t *testing.T) {
 			} else {
 				g.Expect(err).NotTo(HaveOccurred())
 			}
+		})
+	}
+}
+
+func TestIsIPManagedAzureStackHubReadsTagsFromPublicIP(t *testing.T) {
+	notFound := &azcore.ResponseError{StatusCode: http.StatusNotFound}
+	tests := []struct {
+		name         string
+		result       any
+		getErr       error
+		wantManaged  bool
+		wantNotFound bool
+	}{
+		{
+			name:        "owned value response is managed",
+			result:      armnetwork.PublicIPAddress{Tags: managedTags.Properties.Tags},
+			wantManaged: true,
+		},
+		{
+			name:        "unowned pointer response is unmanaged",
+			result:      &armnetwork.PublicIPAddress{Tags: unmanagedTags.Properties.Tags},
+			wantManaged: false,
+		},
+		{
+			name:        "missing tags are unmanaged",
+			result:      armnetwork.PublicIPAddress{},
+			wantManaged: false,
+		},
+		{
+			name:         "not found remains an error for Delete to treat as unmanaged",
+			getErr:       notFound,
+			wantNotFound: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			scope := mock_publicips.NewMockPublicIPScope(ctrl)
+			scope.EXPECT().CloudEnvironment().Return(azure.AzureStackCloudName).AnyTimes()
+			if tt.getErr == nil {
+				scope.EXPECT().ClusterName().Return("my-cluster")
+			}
+			getter := mock_async.NewMockGetter(ctrl)
+			getter.EXPECT().Get(gomockinternal.AContext(), &fakePublicIPSpec1).Return(tt.result, tt.getErr)
+
+			service := &Service{Scope: scope, Getter: getter}
+			managed, err := service.isIPManaged(t.Context(), &fakePublicIPSpec1)
+			if tt.wantNotFound {
+				NewWithT(t).Expect(azure.ResourceNotFound(err)).To(BeTrue())
+				NewWithT(t).Expect(managed).To(BeFalse())
+				return
+			}
+			NewWithT(t).Expect(err).NotTo(HaveOccurred())
+			NewWithT(t).Expect(managed).To(Equal(tt.wantManaged))
+		})
+	}
+}
+
+func TestDeletePublicIPAzureStackHubChecksOwnership(t *testing.T) {
+	tests := []struct {
+		name       string
+		result     any
+		getErr     error
+		wantDelete bool
+	}{
+		{
+			name:       "deletes an owned value response",
+			result:     armnetwork.PublicIPAddress{Tags: managedTags.Properties.Tags},
+			wantDelete: true,
+		},
+		{
+			name:   "keeps an unowned pointer response",
+			result: &armnetwork.PublicIPAddress{Tags: unmanagedTags.Properties.Tags},
+		},
+		{
+			name:   "keeps a public IP without tags",
+			result: armnetwork.PublicIPAddress{},
+		},
+		{
+			name:   "keeps a public IP that was not found",
+			getErr: &azcore.ResponseError{StatusCode: http.StatusNotFound},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			scope := mock_publicips.NewMockPublicIPScope(ctrl)
+			scope.EXPECT().DefaultedAzureServiceReconcileTimeout().Return(reconciler.DefaultAzureServiceReconcileTimeout)
+			scope.EXPECT().PublicIPSpecs().Return([]azure.ResourceSpecGetter{&fakePublicIPSpec1})
+			scope.EXPECT().CloudEnvironment().Return(azure.AzureStackCloudName)
+			if tt.getErr == nil {
+				scope.EXPECT().ClusterName().Return("my-cluster")
+			}
+
+			getter := mock_async.NewMockGetter(ctrl)
+			getter.EXPECT().Get(gomockinternal.AContext(), &fakePublicIPSpec1).Return(tt.result, tt.getErr)
+			reconciler := mock_async.NewMockReconciler(ctrl)
+			if tt.wantDelete {
+				reconciler.EXPECT().DeleteResource(gomockinternal.AContext(), &fakePublicIPSpec1, serviceName).Return(nil)
+				scope.EXPECT().UpdateDeleteStatus(infrav1.PublicIPsReadyCondition, serviceName, nil)
+			}
+
+			service := &Service{Scope: scope, Getter: getter, Reconciler: reconciler}
+			NewWithT(t).Expect(service.Delete(t.Context())).NotTo(HaveOccurred())
 		})
 	}
 }
