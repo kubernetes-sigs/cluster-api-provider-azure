@@ -192,7 +192,7 @@ func TestPerCallPolicies(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		g.Expect(r.Header.Get("User-Agent")).To(ContainSubstring("cluster-api-provider-azure/"))
 		g.Expect(r.Header.Get(string(tele.CorrIDKeyVal))).To(Equal(corrID))
-		fmt.Fprintf(w, "Hello, %s", r.Proto)
+		fmt.Fprintf(w, "Hello, %s", r.Proto) // #nosec G705 -- net/http supplies the validated protocol name in this test response.
 	}))
 	defer server.Close()
 
@@ -275,7 +275,7 @@ func TestCustomPutPatchHeaderPolicy(t *testing.T) {
 				for k, v := range tc.expected {
 					g.Expect(r.Header.Get(k)).To(Equal(v))
 				}
-				fmt.Fprintf(w, "Hello, %s", r.Proto)
+				fmt.Fprintf(w, "Hello, %s", r.Proto) // #nosec G705 -- net/http supplies the validated protocol name in this test response.
 			}))
 			defer server.Close()
 

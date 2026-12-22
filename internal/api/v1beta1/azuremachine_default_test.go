@@ -339,8 +339,14 @@ func TestAzureMachineSpec_SetDataDisksDefaults(t *testing.T) {
 			machine.Spec.DataDisks = tc.disks
 			SetDefaultAzureMachineSpecDataDisks(&machine.Spec)
 			if !reflect.DeepEqual(machine.Spec.DataDisks, tc.output) {
-				expected, _ := json.MarshalIndent(tc.output, "", "\t")
-				actual, _ := json.MarshalIndent(machine.Spec.DataDisks, "", "\t")
+				expected, err := json.MarshalIndent(tc.output, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := json.MarshalIndent(machine.Spec.DataDisks, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})

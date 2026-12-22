@@ -313,7 +313,7 @@ func (r *AzureASOManagedControlPlaneReconciler) reconcileKubeconfig(ctx context.
 			return nil, err
 		}
 		tokenExpiresIn = ptr.To(time.Until(token.ExpiresOn))
-		log.V(4).Info("retrieved access token", "expiresOn", token.ExpiresOn, "expiresIn", tokenExpiresIn)
+		log.V(4).Info("retrieved access token", "expiresOn", token.ExpiresOn, "expiresIn", *tokenExpiresIn)
 
 		kubeconfig, err := clientcmd.Load(kubeconfigData)
 		if err != nil {
