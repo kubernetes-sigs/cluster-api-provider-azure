@@ -140,6 +140,8 @@ func SelfHostedSpec(ctx context.Context, inputGetter func() SelfHostedSpecInput)
 			return selfHostedClusterProxy.GetClient().Get(ctx, client.ObjectKey{Name: kubesystem}, ns)
 		}, "5s", "100ms").Should(Succeed(), "Failed to assert self-hosted API server stability")
 
+		asoExpectations := prepareASOResourcesForMove(ctx, input.BootstrapClusterProxy.GetClient(), namespace.Name, cluster.Name)
+
 		By("Moving the cluster to self hosted")
 		clusterctl.Move(ctx, clusterctl.MoveInput{
 			LogFolder:            filepath.Join(input.ArtifactFolder, "clusters", "bootstrap"),
@@ -189,6 +191,9 @@ func SelfHostedSpec(ctx context.Context, inputGetter func() SelfHostedSpecInput)
 			Namespace: selfHostedNamespace.Name,
 			Name:      cluster.Name,
 		}, input.E2EConfig.GetIntervals(specName, "wait-cluster")...)
+
+		verifyASOResourcesMoved(ctx, input.BootstrapClusterProxy.GetClient(), selfHostedClusterProxy.GetClient(), asoExpectations,
+			input.E2EConfig.GetIntervals(specName, "wait-cluster")...)
 
 		controlPlane := framework.GetKubeadmControlPlaneByCluster(ctx, framework.GetKubeadmControlPlaneByClusterInput{
 			Lister:      selfHostedClusterProxy.GetClient(),

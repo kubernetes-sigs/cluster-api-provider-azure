@@ -99,8 +99,10 @@ ASO v2.22 requires TLS 1.3 by default for the webhook and secure metrics servers
 ### Pre-upgrade workaround for ASO-managed CRDs
 
 Beginning with CAPZ v1.29.0, CAPZ configures its embedded ASO with
-`--crd-labels=cluster.x-k8s.io/provider=infrastructure-azure`, so ASO applies the CAPZ provider label to every
-CRD it manages and no manual step is needed.
+`--crd-labels=cluster.x-k8s.io/provider=infrastructure-azure,clusterctl.cluster.x-k8s.io=true`, so ASO applies
+the CAPZ provider label (and the `clusterctl` label used by `clusterctl move`, see
+[Migrating a cluster with `clusterctl move`](#migrating-a-cluster-with-clusterctl-move)) to every CRD it manages
+and no manual step is needed.
 
 The label has to already be present when `clusterctl upgrade` runs, which means it must have been applied by
 the CAPZ release that is *currently installed* on the management cluster. When upgrading from a CAPZ release
@@ -148,16 +150,43 @@ resources. Note that `clusterctl move` will not move user-managed ASO resources.
 
 ### Migrating a cluster with `clusterctl move`
 
-When you `clusterctl move` a cluster between management clusters, the CAPZ objects move automatically along
-with the Cluster that owns them: `clusterctl` moves every object reachable through the Cluster's
-owner-reference hierarchy for the CRDs it recognizes. The CAPZ `AzureASOManaged*` resources (and the `Cluster`,
-`MachinePool`, and so on) are in that set. The inline ASO resources that CAPZ creates inside them (for example
-the ASO `ResourceGroup`, `ManagedCluster`, and `ManagedClustersAgentPool`) are not: their CRDs are installed
-by ASO and do not carry the `clusterctl.cluster.x-k8s.io` label, so `clusterctl` does not discover them and the
-owner-reference chain stops at the `AzureASOManaged*` resources. After the move, CAPZ on the target recreates the
-inline ASO resources from the moved `AzureASOManaged*` resources, and ASO on the target manages the existing Azure
-resources once `clusterctl` unpauses the Cluster. CAPZ sets `reconcile-policy: skip` on the inline ASO resources on
-the source before the move (see below), so deleting them from the source does not change anything in Azure.
+When you `clusterctl move` a namespace between management clusters, `clusterctl` moves the Clusters in that
+namespace and every object reachable through their owner-reference hierarchies, for the CRDs that carry the
+`clusterctl.cluster.x-k8s.io` label. Beginning with CAPZ v1.29.0, CAPZ configures its embedded ASO to apply
+`clusterctl.cluster.x-k8s.io: "true"` to every CRD it manages. The label enables discovery without forcing all ASO
+resources to move: the ASO resources that CAPZ creates for a cluster (for example the `ResourceGroup`,
+`ManagedCluster`, and `ManagedClustersAgentPool` defined inline in the `AzureASOManaged*` resources, or created for
+an `AzureCluster` or `AzureManagedControlPlane`) are owned by CAPZ resources, so they move with their owners.
+Unrelated ASO resources are not moved by default.
+
+<aside class="note warning">
+
+<h1> Warning </h1>
+
+Use a `clusterctl` release that includes
+[kubernetes-sigs/cluster-api#14660](https://github.com/kubernetes-sigs/cluster-api/pull/14660) to move clusters whose
+ASO resources `clusterctl` discovers. Older `clusterctl` releases drop all other annotations from each source object
+right before deleting it, including the `serviceoperator.azure.com/reconcile-policy: skip` annotation that CAPZ sets
+before the move. ASO on the source can then treat the deletion as a request to delete the Azure resource.
+
+If you must use an older `clusterctl`, remove the label from the ASO CRDs on the source management cluster before
+running `move`. ASO restores the label the next time it starts.
+
+```bash
+kubectl label customresourcedefinitions \
+  --selector=app.kubernetes.io/name=azure-service-operator \
+  clusterctl.cluster.x-k8s.io-
+```
+
+This also applies to management clusters first created with a CAPZ release older than v1.25.0, whose ASO CRDs were
+installed by `clusterctl init` and may still carry the label.
+
+</aside>
+
+On CAPZ v1.25 through v1.28, ASO installs its own CRDs without the `clusterctl.cluster.x-k8s.io` label, so
+`clusterctl` does not discover the ASO resources and the owner-reference chain stops at the CAPZ resources. CAPZ
+on the target then recreates the ASO resources from the moved CAPZ resources, and ASO on the target manages the
+existing Azure resources once `clusterctl` unpauses the Cluster.
 
 A few things to keep in mind:
 

@@ -27,9 +27,9 @@ patches:
       - op: test
         path: /spec/template/spec/containers/0/args/10
         value: --crd-labels=
-      - op: replace # ASO applies these labels to every CRD it manages (ASO v2.21.0+).
+      - op: replace # ASO applies these labels to every CRD it manages (ASO v2.21.0+). The provider label ties the CRDs to CAPZ for clusterctl upgrade. The clusterctl label lets clusterctl move discover ASO resources, so the ones CAPZ creates move with their owners. Its value is "true", not the "" clusterctl uses for provider components, so that clusterctl delete does not treat these CRDs (which can include non-CAPZ ADDITIONAL_ASO_CRDS) as CAPZ components.
         path: /spec/template/spec/containers/0/args/10
-        value: --crd-labels=cluster.x-k8s.io/provider=infrastructure-azure
+        value: --crd-labels=cluster.x-k8s.io/provider=infrastructure-azure,clusterctl.cluster.x-k8s.io=true
     target:
       group: apps
       kind: Deployment
