@@ -23,6 +23,7 @@ import (
 	. "github.com/onsi/gomega"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cluster-api-provider-azure/azure"
 	"sigs.k8s.io/cluster-api-provider-azure/azure/services/resourceskus"
 )
 
@@ -87,6 +88,32 @@ func TestParameters(t *testing.T) {
 				g.Expect(err).NotTo(HaveOccurred())
 			}
 			tc.expect(g, result)
+		})
+	}
+}
+
+func TestParametersAzureStackHubFallsBackWhenAvailabilitySetSKUIsUnavailable(t *testing.T) {
+	tests := []struct {
+		name string
+		sku  *resourceskus.SKU
+	}{
+		{name: "sku lookup failed"},
+		{name: "sku capability is missing", sku: &resourceskus.SKU{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spec := &AvailabilitySetSpec{
+				Name:             "test-as",
+				ResourceGroup:    "test-rg",
+				ClusterName:      "test-cluster",
+				Location:         "test-location",
+				CloudEnvironment: azure.AzureStackCloudName,
+				SKU:              tt.sku,
+			}
+			result, err := spec.Parameters(t.Context(), nil)
+			NewWithT(t).Expect(err).NotTo(HaveOccurred())
+			availabilitySet := result.(armcompute.AvailabilitySet)
+			NewWithT(t).Expect(availabilitySet.Properties.PlatformFaultDomainCount).To(Equal(ptr.To(int32(2))))
 		})
 	}
 }
