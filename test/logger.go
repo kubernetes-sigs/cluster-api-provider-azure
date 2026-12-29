@@ -128,13 +128,13 @@ func getClusterctlConfigPath() string {
 		config = path.Join(getArtifactsFolder(), "repository", "clusterctl-config.yaml")
 	}
 
-	if _, err := os.Stat(config); os.IsNotExist(err) {
+	if _, err := os.Stat(config); os.IsNotExist(err) { // #nosec G703 -- The test runner controls CLUSTERCTL_CONFIG and ARTIFACTS.
 		// If the file does not exist, create it and the directory structure
-		if err := os.MkdirAll(filepath.Dir(config), 0750); err != nil {
+		if err := os.MkdirAll(filepath.Dir(config), 0750); err != nil { // #nosec G703 -- Create the directory selected by the test runner.
 			fmt.Printf("Error creating directory: %v\n", err)
 			return ""
 		}
-		file, err := os.Create(filepath.Clean(config))
+		file, err := os.Create(filepath.Clean(config)) // #nosec G703 -- Create the configuration file selected by the test runner.
 		if err != nil {
 			fmt.Printf("Error creating file: %v\n", err)
 			return ""

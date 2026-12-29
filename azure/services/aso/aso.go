@@ -244,7 +244,7 @@ func (r *reconciler[T]) CreateOrUpdateResource(ctx context.Context, spec azure.A
 		return existing, nil
 	}
 	log.V(2).Info("creating or updating resource", "diff", diff)
-	return r.createOrUpdateResource(ctx, existing, parameters, resourceExists, serviceName)
+	return zero, r.createOrUpdateResource(ctx, existing, parameters, resourceExists, serviceName)
 }
 
 // PatchedParameters returns the Parameters of spec with patches applied.
@@ -301,8 +301,7 @@ func applyPatches[T genruntime.MetaObject](scheme *runtime.Scheme, spec azure.AS
 	return t, nil
 }
 
-func (r *reconciler[T]) createOrUpdateResource(ctx context.Context, existing T, parameters client.Object, resourceExists bool, serviceName string) (T, error) {
-	var zero T
+func (r *reconciler[T]) createOrUpdateResource(ctx context.Context, existing T, parameters client.Object, resourceExists bool, serviceName string) error {
 	var err error
 	var logMessageVerbPrefix string
 	if resourceExists {
@@ -314,13 +313,13 @@ func (r *reconciler[T]) createOrUpdateResource(ctx context.Context, existing T, 
 	}
 	if err == nil {
 		// Resources need to be requeued to wait for the create or update to finish.
-		return zero, azure.WithTransientError(azure.NewOperationNotDoneError(&infrav1.Future{
+		return azure.WithTransientError(azure.NewOperationNotDoneError(&infrav1.Future{
 			Type:          createOrUpdateFutureType,
 			ResourceGroup: parameters.GetNamespace(),
 			Name:          parameters.GetName(),
 		}), requeueInterval)
 	}
-	return zero, errors.Wrapf(err, "failed to %se resource %s/%s (service: %s)", logMessageVerbPrefix, parameters.GetNamespace(), parameters.GetName(), serviceName)
+	return errors.Wrapf(err, "failed to %se resource %s/%s (service: %s)", logMessageVerbPrefix, parameters.GetNamespace(), parameters.GetName(), serviceName)
 }
 
 // DeleteResource implements the logic for deleting a resource Asynchronously.

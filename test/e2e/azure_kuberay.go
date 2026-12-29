@@ -368,7 +368,7 @@ func InstallHelmChart(ctx context.Context, clusterProxy framework.ClusterProxy, 
 	By(fmt.Sprintf("Installing Helm chart %s/%s as release %s using kubeconfig %s", repoName, chartName, releaseName, kubeconfigPath))
 
 	// Add the Helm repo
-	repoAddCmd := exec.CommandContext(ctx, "helm", "repo", "add", repoName, repoURL)
+	repoAddCmd := exec.CommandContext(ctx, "helm", "repo", "add", repoName, repoURL) // #nosec G204 -- Repository arguments come from the e2e test definition.
 	repoAddCmd.Env = append(repoAddCmd.Environ(), fmt.Sprintf("KUBECONFIG=%s", kubeconfigPath))
 	output, err := repoAddCmd.CombinedOutput()
 	Logf("helm repo add output: %s", string(output))
@@ -567,7 +567,7 @@ func describeKubeRayOperatorLogs(ctx context.Context, clientset *kubernetes.Clie
 	}
 	b := strings.Builder{}
 	for _, pod := range pods.Items {
-		b.WriteString(fmt.Sprintf("\nLogs for KubeRay operator pod %s:\n", pod.Name))
+		fmt.Fprintf(&b, "\nLogs for KubeRay operator pod %s:\n", pod.Name)
 		b.WriteString(getPodLogs(ctx, clientset, pod))
 	}
 	return b.String()
@@ -578,9 +578,9 @@ func describeRayJobStatus(ctx context.Context, dynamicClient dynamic.Interface, 
 	b := strings.Builder{}
 	rj, err := dynamicClient.Resource(rayJobGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		b.WriteString(fmt.Sprintf("failed to get RayJob %s/%s: %v\n", namespace, name, err))
+		fmt.Fprintf(&b, "failed to get RayJob %s/%s: %v\n", namespace, name, err)
 	} else {
-		b.WriteString(fmt.Sprintf("RayJob %s/%s status: %v\n", namespace, name, rj.Object["status"]))
+		fmt.Fprintf(&b, "RayJob %s/%s status: %v\n", namespace, name, rj.Object["status"])
 	}
 	b.WriteString(describeKubeRayOperatorLogs(ctx, clientset))
 	return b.String()

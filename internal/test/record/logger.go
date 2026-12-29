@@ -313,7 +313,7 @@ func flatten(entry LogEntry) (string, error) {
 	}
 	var str strings.Builder
 	if entry.Prefix != "" {
-		str.WriteString(fmt.Sprintf("[%s] ", entry.Prefix))
+		fmt.Fprintf(&str, "[%s] ", entry.Prefix)
 	}
 	str.WriteString(msgValue)
 	if errorValue != nil {
@@ -327,7 +327,7 @@ func flatten(entry LogEntry) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		str.WriteString(fmt.Sprintf(" %s=%s", k, prettyValue))
+		fmt.Fprintf(&str, " %s=%s", k, prettyValue)
 	}
 	return str.String(), nil
 }

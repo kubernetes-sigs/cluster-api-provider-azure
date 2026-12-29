@@ -79,8 +79,14 @@ func TestResourceGroupDefault(t *testing.T) {
 			t.Parallel()
 			setDefaultAzureClusterResourceGroup(c.cluster)
 			if !reflect.DeepEqual(c.cluster, c.output) {
-				expected, _ := json.MarshalIndent(c.output, "", "\t")
-				actual, _ := json.MarshalIndent(c.cluster, "", "\t")
+				expected, err := json.MarshalIndent(c.output, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := json.MarshalIndent(c.cluster, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
@@ -300,8 +306,14 @@ func TestVnetDefaults(t *testing.T) {
 			t.Parallel()
 			setDefaultAzureClusterVnet(tc.cluster)
 			if !reflect.DeepEqual(tc.cluster, tc.output) {
-				expected, _ := json.MarshalIndent(tc.output, "", "\t")
-				actual, _ := json.MarshalIndent(tc.cluster, "", "\t")
+				expected, err := json.MarshalIndent(tc.output, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := json.MarshalIndent(tc.cluster, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
@@ -1224,8 +1236,14 @@ func TestSubnetDefaults(t *testing.T) {
 			t.Parallel()
 			setDefaultAzureClusterSubnets(tc.cluster)
 			if !reflect.DeepEqual(tc.cluster, tc.output) {
-				expected, _ := json.MarshalIndent(tc.output, "", "\t")
-				actual, _ := json.MarshalIndent(tc.cluster, "", "\t")
+				expected, err := json.MarshalIndent(tc.output, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := json.MarshalIndent(tc.cluster, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
@@ -1348,8 +1366,14 @@ func TestVnetPeeringDefaults(t *testing.T) {
 			t.Parallel()
 			setDefaultAzureClusterVnetPeering(tc.cluster)
 			if !reflect.DeepEqual(tc.cluster, tc.output) {
-				expected, _ := json.MarshalIndent(tc.output, "", "\t")
-				actual, _ := json.MarshalIndent(tc.cluster, "", "\t")
+				expected, err := json.MarshalIndent(tc.output, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := json.MarshalIndent(tc.cluster, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
@@ -1724,8 +1748,14 @@ func TestAPIServerLBDefaults(t *testing.T) {
 			}
 			setDefaultAzureClusterAPIServerLB(tc.cluster)
 			if !reflect.DeepEqual(tc.cluster, tc.output) {
-				expected, _ := json.MarshalIndent(tc.output, "", "\t")
-				actual, _ := json.MarshalIndent(tc.cluster, "", "\t")
+				expected, err := json.MarshalIndent(tc.output, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := json.MarshalIndent(tc.cluster, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
@@ -1807,8 +1837,14 @@ func TestAzureEnviromentDefault(t *testing.T) {
 			t.Parallel()
 			SetDefaultAzureClusterAzureEnvironment(c.cluster)
 			if !reflect.DeepEqual(c.cluster, c.output) {
-				expected, _ := json.MarshalIndent(c.output, "", "\t")
-				actual, _ := json.MarshalIndent(c.cluster, "", "\t")
+				expected, err := json.MarshalIndent(c.output, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := json.MarshalIndent(c.cluster, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
@@ -2481,8 +2517,14 @@ func TestNodeOutboundLBDefaults(t *testing.T) {
 			t.Parallel()
 			setDefaultAzureClusterNodeOutboundLB(tc.cluster)
 			if !reflect.DeepEqual(tc.cluster, tc.output) {
-				expected, _ := json.MarshalIndent(tc.output, "", "\t")
-				actual, _ := json.MarshalIndent(tc.cluster, "", "\t")
+				expected, err := json.MarshalIndent(tc.output, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := json.MarshalIndent(tc.cluster, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
@@ -2671,8 +2713,14 @@ func TestControlPlaneOutboundLBDefaults(t *testing.T) {
 			t.Parallel()
 			setDefaultAzureClusterControlPlaneOutboundLB(tc.cluster)
 			if !reflect.DeepEqual(tc.cluster, tc.output) {
-				expected, _ := json.MarshalIndent(tc.output, "", "\t")
-				actual, _ := json.MarshalIndent(tc.cluster, "", "\t")
+				expected, err := json.MarshalIndent(tc.output, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := json.MarshalIndent(tc.cluster, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
@@ -2893,8 +2941,14 @@ func TestBastionDefault(t *testing.T) {
 			t.Parallel()
 			setDefaultAzureClusterBastion(c.cluster)
 			if !reflect.DeepEqual(c.cluster, c.output) {
-				expected, _ := json.MarshalIndent(c.output, "", "\t")
-				actual, _ := json.MarshalIndent(c.cluster, "", "\t")
+				expected, err := json.MarshalIndent(c.output, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := json.MarshalIndent(c.cluster, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})

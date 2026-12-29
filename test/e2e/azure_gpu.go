@@ -133,7 +133,7 @@ func getGPUOperatorPodLogs(ctx context.Context, clientset *kubernetes.Clientset)
 	}, retryableOperationTimeout, retryableOperationSleepBetweenRetries).Should(Succeed())
 	b := strings.Builder{}
 	for _, pod := range pods.Items {
-		b.WriteString(fmt.Sprintf("\nLogs for pod %s:\n", pod.Name))
+		fmt.Fprintf(&b, "\nLogs for pod %s:\n", pod.Name)
 		b.WriteString(getPodLogs(ctx, clientset, pod))
 	}
 	return b.String()

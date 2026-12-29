@@ -140,32 +140,32 @@ func GetWaitForDeploymentsAvailableInput(ctx context.Context, clusterProxy frame
 // Helm chart install via CAAPH failed).
 func describeDeploymentsInNamespace(ctx context.Context, clientset *kubernetes.Clientset, namespace, name string) string {
 	b := strings.Builder{}
-	b.WriteString(fmt.Sprintf("Deployment %s/%s never appeared", namespace, name))
+	fmt.Fprintf(&b, "Deployment %s/%s never appeared", namespace, name)
 	if clientset == nil {
 		b.WriteString("\nclientset is nil, so skipping output of namespace state")
 		return b.String()
 	}
 	deployments, err := clientset.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		b.WriteString(fmt.Sprintf("\nfailed to list deployments in namespace %s: %s\n", namespace, err.Error()))
+		fmt.Fprintf(&b, "\nfailed to list deployments in namespace %s: %s\n", namespace, err.Error())
 	} else {
-		b.WriteString(fmt.Sprintf("\nDeployments currently in namespace %s: %d\n", namespace, len(deployments.Items)))
+		fmt.Fprintf(&b, "\nDeployments currently in namespace %s: %d\n", namespace, len(deployments.Items))
 		for i := range deployments.Items {
 			dep := &deployments.Items[i]
-			b.WriteString(fmt.Sprintf("  %s: replicas=%d ready=%d available=%d\n", dep.Name, dep.Status.Replicas, dep.Status.ReadyReplicas, dep.Status.AvailableReplicas))
+			fmt.Fprintf(&b, "  %s: replicas=%d ready=%d available=%d\n", dep.Name, dep.Status.Replicas, dep.Status.ReadyReplicas, dep.Status.AvailableReplicas)
 		}
 	}
 	pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		b.WriteString(fmt.Sprintf("failed to list pods in namespace %s: %s\n", namespace, err.Error()))
+		fmt.Fprintf(&b, "failed to list pods in namespace %s: %s\n", namespace, err.Error())
 	} else {
-		b.WriteString(fmt.Sprintf("Pods currently in namespace %s: %d\n", namespace, len(pods.Items)))
+		fmt.Fprintf(&b, "Pods currently in namespace %s: %d\n", namespace, len(pods.Items))
 		for i := range pods.Items {
 			pod := &pods.Items[i]
-			b.WriteString(fmt.Sprintf("  %s: phase=%s\n", pod.Name, pod.Status.Phase))
+			fmt.Fprintf(&b, "  %s: phase=%s\n", pod.Name, pod.Status.Phase)
 			for _, cs := range pod.Status.ContainerStatuses {
 				if w := cs.State.Waiting; w != nil {
-					b.WriteString(fmt.Sprintf("    container %s waiting: reason=%q message=%q\n", cs.Name, w.Reason, w.Message))
+					fmt.Fprintf(&b, "    container %s waiting: reason=%q message=%q\n", cs.Name, w.Reason, w.Message)
 				}
 			}
 		}
@@ -177,9 +177,9 @@ func describeDeploymentsInNamespace(ctx context.Context, clientset *kubernetes.C
 func DescribeFailedDeployment(ctx context.Context, input WaitForDeploymentsAvailableInput) string {
 	namespace, name := input.Deployment.GetNamespace(), input.Deployment.GetName()
 	b := strings.Builder{}
-	b.WriteString(fmt.Sprintf("Deployment %s/%s failed",
-		namespace, name))
-	b.WriteString(fmt.Sprintf("\nDeployment:\n%s\n", prettyPrint(input.Deployment)))
+	fmt.Fprintf(&b, "Deployment %s/%s failed",
+		namespace, name)
+	fmt.Fprintf(&b, "\nDeployment:\n%s\n", prettyPrint(input.Deployment))
 	b.WriteString(describeEvents(ctx, input.Clientset, namespace, name))
 	b.WriteString(describeDeploymentPods(ctx, input.Clientset, input.Deployment))
 	b.WriteString(describeEnvFromConfigMaps(ctx, input.Clientset, input.Deployment))
@@ -212,12 +212,12 @@ func describeEnvFromConfigMaps(ctx context.Context, clientset *kubernetes.Client
 			name := ef.ConfigMapRef.Name
 			cm, err := clientset.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
 			if err != nil {
-				b.WriteString(fmt.Sprintf("\nenvFrom ConfigMap %s/%s: failed to get: %s\n", namespace, name, err.Error()))
+				fmt.Fprintf(&b, "\nenvFrom ConfigMap %s/%s: failed to get: %s\n", namespace, name, err.Error())
 				continue
 			}
-			b.WriteString(fmt.Sprintf("\nenvFrom ConfigMap %s/%s keys:\n", namespace, name))
+			fmt.Fprintf(&b, "\nenvFrom ConfigMap %s/%s keys:\n", namespace, name)
 			for k, v := range cm.Data {
-				b.WriteString(fmt.Sprintf("  %s: %s\n", k, envValueState(v)))
+				fmt.Fprintf(&b, "  %s: %s\n", k, envValueState(v))
 			}
 		}
 	}
@@ -251,31 +251,31 @@ func describeDeploymentPods(ctx context.Context, clientset *kubernetes.Clientset
 	namespace := deployment.GetNamespace()
 	selector, err := metav1.LabelSelectorAsSelector(deployment.Spec.Selector)
 	if err != nil {
-		b.WriteString(fmt.Sprintf("\nfailed to build pod selector for deployment %s/%s: %s\n", namespace, deployment.GetName(), err.Error()))
+		fmt.Fprintf(&b, "\nfailed to build pod selector for deployment %s/%s: %s\n", namespace, deployment.GetName(), err.Error())
 		return b.String()
 	}
 	pods, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
 	if err != nil {
-		b.WriteString(fmt.Sprintf("\nfailed to list pods for deployment %s/%s: %s\n", namespace, deployment.GetName(), err.Error()))
+		fmt.Fprintf(&b, "\nfailed to list pods for deployment %s/%s: %s\n", namespace, deployment.GetName(), err.Error())
 		return b.String()
 	}
-	b.WriteString(fmt.Sprintf("\nPods for deployment %s/%s (matching %q):\n", namespace, deployment.GetName(), selector.String()))
+	fmt.Fprintf(&b, "\nPods for deployment %s/%s (matching %q):\n", namespace, deployment.GetName(), selector.String())
 	if len(pods.Items) == 0 {
 		b.WriteString("no pods found\n")
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		b.WriteString(fmt.Sprintf("\nPod %s/%s: phase=%s node=%q\n", pod.Namespace, pod.Name, pod.Status.Phase, pod.Spec.NodeName))
+		fmt.Fprintf(&b, "\nPod %s/%s: phase=%s node=%q\n", pod.Namespace, pod.Name, pod.Status.Phase, pod.Spec.NodeName)
 		for _, cond := range pod.Status.Conditions {
-			b.WriteString(fmt.Sprintf("  condition %s=%s reason=%q message=%q\n", cond.Type, cond.Status, cond.Reason, cond.Message))
+			fmt.Fprintf(&b, "  condition %s=%s reason=%q message=%q\n", cond.Type, cond.Status, cond.Reason, cond.Message)
 		}
 		for _, cs := range pod.Status.ContainerStatuses {
-			b.WriteString(fmt.Sprintf("  container %s: ready=%t restartCount=%d\n", cs.Name, cs.Ready, cs.RestartCount))
+			fmt.Fprintf(&b, "  container %s: ready=%t restartCount=%d\n", cs.Name, cs.Ready, cs.RestartCount)
 			if w := cs.State.Waiting; w != nil {
-				b.WriteString(fmt.Sprintf("    waiting: reason=%q message=%q\n", w.Reason, w.Message))
+				fmt.Fprintf(&b, "    waiting: reason=%q message=%q\n", w.Reason, w.Message)
 			}
 			if t := cs.State.Terminated; t != nil {
-				b.WriteString(fmt.Sprintf("    terminated: reason=%q exitCode=%d message=%q\n", t.Reason, t.ExitCode, t.Message))
+				fmt.Fprintf(&b, "    terminated: reason=%q exitCode=%d message=%q\n", t.Reason, t.ExitCode, t.Message)
 			}
 		}
 		b.WriteString(describeEvents(ctx, clientset, pod.Namespace, pod.Name))
@@ -328,9 +328,9 @@ func WaitForJobComplete(ctx context.Context, input WaitForJobCompleteInput, inte
 func DescribeFailedJob(ctx context.Context, input WaitForJobCompleteInput) string {
 	namespace, name := input.Job.GetNamespace(), input.Job.GetName()
 	b := strings.Builder{}
-	b.WriteString(fmt.Sprintf("Job %s/%s failed",
-		namespace, name))
-	b.WriteString(fmt.Sprintf("\nJob:\n%s\n", prettyPrint(input.Job)))
+	fmt.Fprintf(&b, "Job %s/%s failed",
+		namespace, name)
+	fmt.Fprintf(&b, "\nJob:\n%s\n", prettyPrint(input.Job))
 	b.WriteString(describeEvents(ctx, input.Clientset, namespace, name))
 	b.WriteString(getJobPodLogs(ctx, input))
 	return b.String()
@@ -349,7 +349,7 @@ func getJobPodLogs(ctx context.Context, input WaitForJobCompleteInput) string {
 	b := strings.Builder{}
 	var lastLog string
 	for podName, log := range logs {
-		b.WriteString(fmt.Sprintf("\nLogs for pod %s:\n", podName))
+		fmt.Fprintf(&b, "\nLogs for pod %s:\n", podName)
 		if logsAreSimilar(lastLog, log) {
 			b.WriteString("(Omitted because of similarity to previous pod's logs.)")
 		} else {
@@ -443,9 +443,9 @@ func WaitForDaemonsets(ctx context.Context, clusterProxy framework.ClusterProxy,
 func DescribeFailedDaemonset(ctx context.Context, input WaitForDaemonsetInput) string {
 	namespace, name := input.DaemonSet.GetNamespace(), input.DaemonSet.GetName()
 	b := strings.Builder{}
-	b.WriteString(fmt.Sprintf("Service %s/%s failed",
-		namespace, name))
-	b.WriteString(fmt.Sprintf("\nService:\n%s\n", prettyPrint(input.DaemonSet)))
+	fmt.Fprintf(&b, "Service %s/%s failed",
+		namespace, name)
+	fmt.Fprintf(&b, "\nService:\n%s\n", prettyPrint(input.DaemonSet))
 	b.WriteString(describeEvents(ctx, input.Clientset, namespace, name))
 	return b.String()
 }
@@ -485,9 +485,9 @@ func WaitForServiceAvailable(ctx context.Context, input WaitForServiceAvailableI
 func DescribeFailedService(ctx context.Context, input WaitForServiceAvailableInput) string {
 	namespace, name := input.Service.GetNamespace(), input.Service.GetName()
 	b := strings.Builder{}
-	b.WriteString(fmt.Sprintf("Service %s/%s failed",
-		namespace, name))
-	b.WriteString(fmt.Sprintf("\nService:\n%s\n", prettyPrint(input.Service)))
+	fmt.Fprintf(&b, "Service %s/%s failed",
+		namespace, name)
+	fmt.Fprintf(&b, "\nService:\n%s\n", prettyPrint(input.Service))
 	b.WriteString(describeEvents(ctx, input.Clientset, namespace, name))
 	return b.String()
 }
@@ -713,7 +713,7 @@ func newSSHConfig() (*ssh.ClientConfig, error) {
 	if keyfile == "" {
 		keyfile = ".sshkey"
 	}
-	if _, err := os.Stat(keyfile); os.IsNotExist(err) {
+	if _, err := os.Stat(keyfile); os.IsNotExist(err) { // #nosec G703 -- The test runner selects its SSH key path through the environment.
 		if !filepath.IsAbs(keyfile) {
 			// current working directory may be test/e2e, so look in the project root
 			keyfile = filepath.Join("..", "..", keyfile)
@@ -735,7 +735,7 @@ func newSSHConfig() (*ssh.ClientConfig, error) {
 
 // publicKeyFile parses and returns the public key from the specified private key file.
 func publicKeyFile(file string) (ssh.AuthMethod, error) {
-	buffer, err := os.ReadFile(file)
+	buffer, err := os.ReadFile(file) // #nosec G703 -- The caller supplies the test runner's SSH key path.
 	if err != nil {
 		return nil, err
 	}
