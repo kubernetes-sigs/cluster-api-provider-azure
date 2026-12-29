@@ -96,6 +96,8 @@ fi
 # AZURE_IDENTITY_ID_FILEPATH - A local filepath to store the newly created user-assigned identity if not bringing your own
 # ADDITIONAL_ASO_CRDS - Extra ASO CRD patterns to install. If it includes authorization.azure.com CRDs, the newly
 #    created user-assigned identity may also create role assignments, limited to the roles in ASSIGNABLE_ROLE_IDS
+# ADDITIONAL_ASSIGNABLE_ROLE_IDS - Comma-separated role definition GUIDs the identity may also assign, for jobs whose
+#    templates assign more roles than ASSIGNABLE_ROLE_IDS, such as the ARO HCP E2E
 function checkAZWIENVPreReqsAndCreateFiles() {
   if [[ -z "${SERVICE_ACCOUNT_SIGNING_PUB_FILEPATH}" || -z "${SERVICE_ACCOUNT_SIGNING_KEY_FILEPATH}" ]]; then
     export SERVICE_ACCOUNT_SIGNING_PUB_FILEPATH="${REPO_ROOT}/capz-wi-sa.pub"
@@ -202,7 +204,7 @@ EOF
       #   - Contributor (b24988ac-6180-42a0-ab88-20f7382dd24c): the cluster-autoscaler Azure
       #     e2e template assigns it to the autoscaler's workload identity on the AKS node
       #     resource group.
-      ASSIGNABLE_ROLE_IDS="b24988ac-6180-42a0-ab88-20f7382dd24c"
+      ASSIGNABLE_ROLE_IDS="b24988ac-6180-42a0-ab88-20f7382dd24c${ADDITIONAL_ASSIGNABLE_ROLE_IDS:+,${ADDITIONAL_ASSIGNABLE_ROLE_IDS}}"
       ROLE_ASSIGNMENT_WRITE_CONDITION="(!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${ASSIGNABLE_ROLE_IDS}} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'})"
       ROLE_ASSIGNMENT_DELETE_CONDITION="(!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${ASSIGNABLE_ROLE_IDS}} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'})"
       ROLE_ASSIGNMENT_CONDITION="(${ROLE_ASSIGNMENT_WRITE_CONDITION}) AND (${ROLE_ASSIGNMENT_DELETE_CONDITION})"

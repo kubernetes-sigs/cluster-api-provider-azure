@@ -27,6 +27,9 @@ resources and changes the type of `Workspace.spec.encryption.kekIdentity.useSyst
 `synapse`, and ASO v2.22 removes the `dbformariadb` resources. If you use any of these through
 `ADDITIONAL_ASO_CRDS` or as user-managed ASO resources, migrate or correct them before upgrading.
 
+For CAPZ v1.29 with ASO v2.22 to CAPZ v1.30 with ASO v2.23, check any CEL export expressions as described in
+[ASO v2.23 upgrade changes](#aso-v223-upgrade-changes) before upgrading.
+
 For example, to upgrade from CAPZ v1.18.x to v1.20.x, first upgrade to v1.19.x and let the management cluster
 stabilize before upgrading to v1.20.x. Skipping a CAPZ minor version is unsupported because it can bypass CAPZ
 changes. This is separate from ASO versioning: a CAPZ release may bundle an ASO version that skips one or more
@@ -95,6 +98,16 @@ ASO v2.22 requires TLS 1.3 by default for the webhook and secure metrics servers
 [Configuration with Environment Variables](#configuration-with-environment-variables). See the
 [ASO v2.21 release notes](https://github.com/Azure/azure-service-operator/releases/tag/v2.21.0) and
 [ASO v2.22 release notes](https://github.com/Azure/azure-service-operator/releases/tag/v2.22.0).
+
+### ASO v2.23 upgrade changes
+
+ASO v2.23 limits the cost of the CEL expressions in `spec.operatorSpec.configMapExpressions` and
+`spec.operatorSpec.secretExpressions` that export values to ConfigMaps and Secrets. Expressions that exceed the
+limits now fail, and the limits are not configurable. CAPZ does not set these expressions itself, but you may
+have added them to ASO resources in `spec.resources` of an `AzureASOManagedCluster`,
+`AzureASOManagedControlPlane` or `AzureASOManagedMachinePool`, or to user-managed ASO resources. Simplify such
+expressions, export less data, or lower the numeric formatting precision before upgrading. See the
+[ASO v2.23 release notes](https://github.com/Azure/azure-service-operator/releases/tag/v2.23.0).
 
 ### Pre-upgrade workaround for ASO-managed CRDs
 
