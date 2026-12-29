@@ -416,7 +416,52 @@ func TestAROMachinePoolService_NodePoolOwner(t *testing.T) {
 	g.Expect(owner).To(Equal("my-hcp"))
 }
 
+func TestAROMachinePoolService_ResourceTags(t *testing.T) {
+	g := NewWithT(t)
+	// The HcpOpenShiftCluster has a different name than the CAPI Cluster, and the AROMachinePool, its MachinePool,
+	// the Cluster and the AROControlPlane are created at different times.
+	nodePool := nodePoolObject("")
+	nodePool["spec"].(map[string]interface{})["tags"] = map[string]interface{}{"team": "sre"}
+	env := newMPTestEnv(t, mpFixture{hcpName: "my-hcp", nodePoolResources: []runtime.RawExtension{rawResource(nodePool)}})
+	createdAt := time.Date(2026, 7, 30, 12, 0, 0, 0, time.UTC)
+	env.scope.InfraMachinePool.CreationTimestamp = metav1.NewTime(createdAt)
+	env.scope.MachinePool.CreationTimestamp = metav1.NewTime(createdAt.Add(-time.Hour))
+	env.scope.Cluster.CreationTimestamp = metav1.NewTime(createdAt.Add(-2 * time.Hour))
+	env.controlPlane.CreationTimestamp = metav1.NewTime(createdAt.Add(-3 * time.Hour))
+
+	for i := range 2 {
+		_, err := env.reconcile(t)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(env.mock.resources).To(HaveLen(1))
+		tags, _, err := unstructured.NestedStringMap(env.mock.resources[0].Object, "spec", "tags")
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(tags).To(Equal(map[string]string{
+			"team":                                 "sre",
+			infrav1.ClusterTagKey(testClusterName): string(infrav1.ResourceLifecycleOwned),
+			"createdBy":                            "cluster-api-provider-azure",
+			"createdAt":                            "2026-07-30T12:00:00Z",
+		}), "reconciliation %d", i+1)
+	}
+}
+
 func TestAROMachinePoolService_TerminalSpecErrors(t *testing.T) {
+	t.Run("malformed node pool tags", func(t *testing.T) {
+		g := NewWithT(t)
+		nodePool := nodePoolObject("")
+		nodePool["spec"] = map[string]interface{}{
+			"tags":       map[string]interface{}{"count": int64(123)},
+			"properties": map[string]interface{}{"autoScaling": map[string]interface{}{"min": int64(1), "max": int64(3)}},
+		}
+		env := newMPTestEnv(t, mpFixture{ready: true, nodePoolResources: []runtime.RawExtension{rawResource(nodePool)}, liveNodePool: readyNodePool()})
+
+		_, err := env.reconcile(t)
+		g.Expect(errors.Is(err, reconcile.TerminalError(nil))).To(BeTrue(), "expected a terminal error, got %v", err)
+		g.Expect(env.mock.reconciled).To(BeZero())
+		aroMachinePool, machinePool := env.persisted(t)
+		expectMPReady(g, aroMachinePool, metav1.ConditionFalse, invalidResourcesReason)
+		g.Expect(machinePool.Annotations).NotTo(HaveKey(clusterv1.ReplicasManagedByAnnotation), "a rejected node pool must not claim the MachinePool replicas")
+	})
+
 	t.Run("incompatible node pool owner", func(t *testing.T) {
 		g := NewWithT(t)
 		nodePool := nodePoolObject("")
