@@ -30,6 +30,7 @@ import (
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-azure/internal/test"
+	"sigs.k8s.io/cluster-api-provider-azure/util/aso"
 )
 
 // asoSecretEnvtestWatchFilter is the watch-filter value of the ASO secret controller in the envtest suite.
@@ -131,33 +132,37 @@ var _ = Describe("ASO credential secret revocation", func() {
 		Expect(issued.Annotations).To(HaveKeyWithValue(asoSecretIdentityAnnotation, identityNS.Name+"/current"))
 		Expect(issued.Annotations).To(HaveKeyWithValue(asoSecretIdentityUIDAnnotation, string(identity.UID)))
 
-		// Pausing the AzureCluster stops both CAPZ controllers from reconciling it on its own events (the
-		// AzureCluster controller would otherwise keep updating it), so from here on only the Namespace,
-		// AzureClusterIdentity and Secret watches can trigger revocation. Revocation ignores pause.
-		setPaused := func(paused bool) {
+		setOwnerAnnotations := func(annotations map[string]string) {
 			Eventually(func() error {
-				if err := c.Get(ctx, client.ObjectKeyFromObject(azureCluster), azureCluster); err != nil {
+				if err := apiReader.Get(ctx, client.ObjectKeyFromObject(azureCluster), azureCluster); err != nil {
 					return err
 				}
-				if paused {
-					azureCluster.Annotations = map[string]string{clusterv1.PausedAnnotation: ""}
-				} else {
-					azureCluster.Annotations = nil
-				}
+				azureCluster.Annotations = annotations
 				return c.Update(ctx, azureCluster)
 			}, timeout, interval).Should(Succeed())
 		}
-		setPaused(true)
 
+		By("withdrawing the credential when the paused owner is prepared for a move")
+		setOwnerAnnotations(map[string]string{clusterv1.PausedAnnotation: "", aso.PrepareForMoveAnnotation: "true"})
+		Eventually(secretExists(issued.Name), timeout, interval).Should(BeFalse())
+
+		By("reissuing the credential when move preparation is cancelled")
+		setOwnerAnnotations(nil)
+		Eventually(secretExists(issued.Name), timeout, interval).Should(BeTrue())
+
+		// A normal pause filters out owner events but revocation still runs on
+		// Namespace, AzureClusterIdentity and Secret events.
+		paused := map[string]string{clusterv1.PausedAnnotation: ""}
+		setOwnerAnnotations(paused)
 		By("revoking it when the namespace loses the label the identity's selector matches")
 		setTeamLabel("b")
 		Eventually(secretExists("workload-aso-secret"), timeout, interval).Should(BeFalse())
 
 		By("reissuing it once the label is restored and the cluster is unpaused")
 		setTeamLabel("a")
-		setPaused(false)
+		setOwnerAnnotations(nil)
 		Eventually(secretExists("workload-aso-secret"), timeout, interval).Should(BeTrue())
-		setPaused(true)
+		setOwnerAnnotations(paused)
 
 		By("revoking it when the identity's allowedNamespaces changes")
 		setAllowed(identity, &infrav1.AllowedNamespaces{NamespaceList: []string{"other"}})

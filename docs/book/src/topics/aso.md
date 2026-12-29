@@ -172,7 +172,7 @@ A few things to keep in mind:
   during the migration.
 - **User-managed (BYO) ASO resources are not moved** (see above); you are responsible for migrating those
   yourself.
-- **The ASO credential Secret is not moved unless you label it.** The Secret named by the
+- **User-provided ASO credential Secrets need a move label.** The Secret named by the
   `serviceoperator.azure.com/credential-from` annotation on inline ASO resources (for example the
   `${ASO_CREDENTIAL_SECRET_NAME}` Secret from the `aks-aso` flavor) is not owned by the Cluster and
   does not follow the `<cluster>-<purpose>` naming convention, so `clusterctl move` leaves it on
@@ -182,6 +182,48 @@ A few things to keep in mind:
   `templates/flavors/aks-aso/credentials.yaml` does, or create the Secret on the target before running `move`.
   `clusterctl move` deletes a labeled Secret from the source, so do not label a Secret that user-managed ASO
   resources on the source still use.
+
+#### Prepare CAPZ-generated ASO credentials for a move
+
+If CAPZ generated `<cluster-name>-aso-secret`, **prepare the source before running `clusterctl move`**.
+The Secret records the UID of the `AzureClusterIdentity` that issued it. The identity gets a new UID on
+the target, so CAPZ revokes a copied Secret while `clusterctl` is still restoring it. This can fail the
+move with `error patching managed fields ... Secret ... not found`.
+
+This is an opt-in step. Use a source CAPZ version that supports the `prepare-for-move` annotation below.
+Set `SOURCE` and `TARGET` to the management cluster kubeconfig paths and `NS` to the namespace to move.
+For each Cluster with a generated Secret, set `CLUSTER` to the CAPI Cluster name and `OWNER` to its Secret's controlling
+`azurecluster/<name>` or `azuremanagedcontrolplane/<name>`. Do not use this procedure for a user-provided
+Secret or the identity's `spec.clientSecret`. Make sure the identity and its required inputs will be
+available on the target.
+
+1. Pause **only the credential owner** on the source. `clusterctl` rejects an already paused CAPI
+   `Cluster` and discovers Secrets before it pauses the Cluster itself.
+
+   ```sh
+   kubectl --kubeconfig "$SOURCE" -n "$NS" annotate "$OWNER" \
+     cluster.x-k8s.io/paused=true sigs.k8s.io/cluster-api-provider-azure-prepare-for-move=true
+   kubectl --kubeconfig "$SOURCE" -n "$NS" wait --for=delete "secret/${CLUSTER}-aso-secret" --timeout=3m
+   ```
+
+   CAPZ waits for the owner to clear `clusterctl.cluster.x-k8s.io/block-move` before deleting its
+   generated Secret. If the wait times out, stop and check the owner and controller logs. Do not
+   delete a Secret manually. To cancel before starting the move, remove both annotations on the source.
+
+2. Once all the generated Secrets are gone, move the namespace:
+
+   ```sh
+   clusterctl move --kubeconfig "$SOURCE" --to-kubeconfig "$TARGET" --namespace "$NS"
+   ```
+
+3. After the move succeeds, remove both annotations on each target owner. CAPZ checks the identity's
+   permissions and generates a fresh Secret on the target.
+
+   ```sh
+   kubectl --kubeconfig "$TARGET" -n "$NS" annotate "$OWNER" \
+     cluster.x-k8s.io/paused- sigs.k8s.io/cluster-api-provider-azure-prepare-for-move-
+   kubectl --kubeconfig "$TARGET" -n "$NS" wait --for=create "secret/${CLUSTER}-aso-secret" --timeout=3m
+   ```
 
 ## Configuration with Environment Variables
 

@@ -41,6 +41,7 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	clusterctlv1 "sigs.k8s.io/cluster-api/cmd/clusterctl/api/v1alpha3"
 	"sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/cluster-api/util/annotations"
 	capilabels "sigs.k8s.io/cluster-api/util/labels"
@@ -142,14 +143,18 @@ func (asos *ASOSecretReconciler) SetupWithManager(ctx context.Context, mgr ctrl.
 		return errors.Wrap(err, "failed to set up the ASO secret revocation controller")
 	}
 
+	// The owner must still enqueue when it clears block-move while paused for an explicit move.
+	ownerEvents := builder.WithPredicates(
+		predicates.ResourceHasFilterLabel(mgr.GetScheme(), log, asos.WatchFilterValue),
+		predicate.Or(predicates.ResourceNotPaused(mgr.GetScheme(), log), predicate.NewPredicateFuncs(readyForASOSecretRemoval)),
+	)
+
 	// The watch-filter label, external management and pause only decide whether CAPZ may issue
 	// credentials, so Reconcile applies them itself instead of global event filters. That way events for
 	// the ASO Secrets, AzureClusterIdentities and Namespaces always reach the revocation logic.
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(options).
-		For(&infrav1.AzureCluster{},
-			builder.WithPredicates(predicates.ResourceNotPausedAndHasFilterLabel(mgr.GetScheme(), log, asos.WatchFilterValue)),
-		).
+		For(&infrav1.AzureCluster{}, ownerEvents).
 		Named("ASOSecret").
 		Owns(&corev1.Secret{}).
 		// Add a watch on ASO secrets owned by an AzureManagedControlPlane
@@ -161,9 +166,7 @@ func (asos *ASOSecretReconciler) SetupWithManager(ctx context.Context, mgr ctrl.
 		Watches(
 			&infrav1.AzureManagedControlPlane{},
 			&handler.EnqueueRequestForObject{},
-			builder.WithPredicates(
-				predicates.ResourceNotPausedAndHasFilterLabel(mgr.GetScheme(), log, asos.WatchFilterValue),
-			),
+			ownerEvents,
 		).
 		// Add a watch on clusterv1.Cluster object for unpause notifications.
 		Watches(
@@ -299,6 +302,13 @@ func (asos *ASOSecretReconciler) reconcileOwner(ctx context.Context, owner clien
 	return joinErrors(revokeErr, issueErr, withdrawErr, clusterErr)
 }
 
+// clusterctl discovers Secrets before pausing the Cluster. Only an explicit pause of the
+// credential owner, after its ASO resources are paused, can prepare it for discovery.
+func readyForASOSecretRemoval(owner client.Object) bool {
+	_, blocked := owner.GetAnnotations()[clusterctlv1.BlockMoveAnnotation]
+	return !blocked && annotations.HasPaused(owner) && owner.GetAnnotations()[aso.PrepareForMoveAnnotation] == "true"
+}
+
 // issueASOSecret creates or updates owner's ASO credential Secret from its current identity, unless CAPZ
 // doesn't manage the owner or it's paused. It returns the name of the Secret it wrote, if it wrote one.
 func (asos *ASOSecretReconciler) issueASOSecret(ctx context.Context, owner client.Object, cluster *clusterv1.Cluster, ownerRef metav1.OwnerReference, identityRef *corev1.ObjectReference) (string, error) {
@@ -314,6 +324,9 @@ func (asos *ASOSecretReconciler) issueASOSecret(ctx context.Context, owner clien
 
 	// Return early if the ASO Secret Owner(AzureCluster or AzureManagedControlPlane) or Cluster is paused.
 	if annotations.IsPaused(cluster, owner) {
+		if readyForASOSecretRemoval(owner) {
+			return "", asos.deleteOwnedASOSecret(ctx, cluster, ownerRef)
+		}
 		log.Info(fmt.Sprintf("%T or linked Cluster is marked as paused. Won't reconcile", owner))
 		asos.Recorder.Event(owner, corev1.EventTypeNormal, "ClusterPaused",
 			fmt.Sprintf("%T or linked Cluster is marked as paused. Won't reconcile", owner))
